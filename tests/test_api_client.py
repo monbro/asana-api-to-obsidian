@@ -5,11 +5,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 import requests
 
-from src.api.client import AsanaApiClient
+from src.api.client import AsanaApiClient, AsanaApiError
 
 
 @pytest.fixture
-def client() -> AsanaApiClient:
+def client(fake_clock) -> AsanaApiClient:
     return AsanaApiClient(token="test_token_1/xyz")
 
 
@@ -22,47 +22,41 @@ class TestAuthHeader:
 
 
 class TestRateLimiting:
-    @patch("src.api.client.time.sleep")
     @patch.object(requests.Session, "request")
-    def test_sleep_called_before_request(
-        self, mock_request: MagicMock, mock_sleep: MagicMock, client: AsanaApiClient
+    def test_rate_limiter_runs_before_request(
+        self, mock_request: MagicMock, client: AsanaApiClient, fake_clock
     ) -> None:
-        """A ``time.sleep`` call must precede every API request."""
         mock_response = MagicMock()
-        mock_response.raise_for_status.return_value = None
         mock_response.json.return_value = {"data": {"gid": "1", "name": "user"}}
         mock_request.return_value = mock_response
 
         client._api_request("users/me")
-        mock_sleep.assert_called_once()
+        assert fake_clock.now > 0
 
 
 class TestHttpErrorHandling:
-    @patch("src.api.client.time.sleep")
     @patch.object(requests.Session, "request")
-    def test_http_error_returns_none(
-        self, mock_request: MagicMock, mock_sleep: MagicMock, client: AsanaApiClient
+    def test_http_error_raises(
+        self, mock_request: MagicMock, client: AsanaApiClient
     ) -> None:
-        """A 4xx/5xx response must return ``None``, not raise."""
         mock_request.side_effect = requests.exceptions.HTTPError("403 Forbidden")
-        result = client._api_request("users/me")
-        assert result is None
+        with pytest.raises(AsanaApiError):
+            client._api_request("users/me")
 
-    @patch("src.api.client.time.sleep")
     @patch.object(requests.Session, "request")
-    def test_connection_error_returns_none(
-        self, mock_request: MagicMock, mock_sleep: MagicMock, client: AsanaApiClient
+    def test_connection_error_is_retried_then_raises(
+        self, mock_request: MagicMock, client: AsanaApiClient
     ) -> None:
         mock_request.side_effect = requests.exceptions.ConnectionError()
-        result = client._api_request("users/me")
-        assert result is None
+        with pytest.raises(AsanaApiError):
+            client._api_request("users/me")
+        assert mock_request.call_count == 6
 
 
 class TestPagination:
-    @patch("src.api.client.time.sleep")
     @patch.object(requests.Session, "request")
     def test_follows_offset_token(
-        self, mock_request: MagicMock, mock_sleep: MagicMock, client: AsanaApiClient
+        self, mock_request: MagicMock, client: AsanaApiClient
     ) -> None:
         """Pagination must follow ``next_page.offset`` until it is absent."""
         page1 = MagicMock()
@@ -84,10 +78,9 @@ class TestPagination:
         assert results[0]["gid"] == "1"
         assert results[1]["gid"] == "2"
 
-    @patch("src.api.client.time.sleep")
     @patch.object(requests.Session, "request")
     def test_stops_on_missing_next_page(
-        self, mock_request: MagicMock, mock_sleep: MagicMock, client: AsanaApiClient
+        self, mock_request: MagicMock, client: AsanaApiClient
     ) -> None:
         page = MagicMock()
         page.raise_for_status.return_value = None
@@ -100,10 +93,9 @@ class TestPagination:
 
 
 class TestGetUserInfo:
-    @patch("src.api.client.time.sleep")
     @patch.object(requests.Session, "request")
     def test_returns_user_dict(
-        self, mock_request: MagicMock, mock_sleep: MagicMock, client: AsanaApiClient
+        self, mock_request: MagicMock, client: AsanaApiClient
     ) -> None:
         mock_response = MagicMock()
         mock_response.raise_for_status.return_value = None
@@ -116,10 +108,10 @@ class TestGetUserInfo:
         assert user is not None
         assert user["name"] == "Alice"
 
-    @patch("src.api.client.time.sleep")
     @patch.object(requests.Session, "request")
-    def test_returns_none_on_failure(
-        self, mock_request: MagicMock, mock_sleep: MagicMock, client: AsanaApiClient
+    def test_raises_on_failure(
+        self, mock_request: MagicMock, client: AsanaApiClient
     ) -> None:
         mock_request.side_effect = requests.exceptions.ConnectionError()
-        assert client.get_user_info() is None
+        with pytest.raises(AsanaApiError):
+            client.get_user_info()

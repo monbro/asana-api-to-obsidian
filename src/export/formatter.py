@@ -14,6 +14,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.export.frontmatter import build_task_frontmatter, render_frontmatter
+from src.export.zones import ENHANCER_ZONE, USER_ZONE
 from src.utils.files import sanitize_filename
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,7 @@ class MarkdownFormatter:
         stories: Optional[List[Dict]] = None,
         is_reference: bool = False,
         subtask_attachments: Optional[Dict[str, List[Dict[str, str]]]] = None,
+        frontmatter: bool = True,
     ) -> str:
         """Format a full task as Obsidian markdown.
 
@@ -95,7 +98,20 @@ class MarkdownFormatter:
         )
         self._append_stories(lines, stories)
 
-        return "\n".join(lines)
+        head = ""
+        if frontmatter:
+            head = render_frontmatter(
+                build_task_frontmatter(task, project_name, self._section_name(task))
+            )
+        body = "\n".join(lines).rstrip("\n")
+        return f"{head}{body}\n\n{ENHANCER_ZONE}\n{USER_ZONE}"
+
+    @staticmethod
+    def _section_name(task: Dict[str, Any]) -> Optional[str]:
+        memberships = task.get("memberships") or []
+        if not memberships:
+            return None
+        return (memberships[0].get("section") or {}).get("name")
 
     def format_subtask_markdown(
         self,
@@ -200,6 +216,7 @@ class MarkdownFormatter:
         task: Dict[str, Any],
         current_project_name: str,
         primary_project_name: str,
+        current_project_gid: str = "",
     ) -> str:
         """Generate a cross-project reference stub markdown file.
 
@@ -211,7 +228,6 @@ class MarkdownFormatter:
         Returns:
             Markdown string for the reference file.
         """
-        task_id = task.get("gid", "")
         task_name = task.get("name", "Untitled")
         completed = task.get("completed", False)
         assignee = (task.get("assignee") or {}).get("name") or "Unassigned"
@@ -220,15 +236,13 @@ class MarkdownFormatter:
         primary_folder = sanitize_filename(primary_project_name)
         filename = sanitize_filename(task_name)
 
-        return f"""---
-title: {task_name}
-status: {'completed' if completed else 'pending'}
-project: {current_project_name}
-asana_id: {task_id}
-type: reference
-original_project: {primary_project_name}
----
+        data = build_task_frontmatter(
+            task, current_project_name, self._section_name(task), kind="reference"
+        )
+        data["asana_project_gid"] = current_project_gid or None
+        data["original_project"] = primary_project_name
 
+        return f"""{render_frontmatter(data)}
 # {task_name}
 
 > **This is a reference to a task in another project.**
@@ -313,7 +327,7 @@ original_project: {primary_project_name}
                 lines.append(f"- [ ] [[{fname}]]")
             lines.append("")
 
-        return "\n".join(lines)
+        return "\n".join(lines).rstrip("\n") + f"\n\n{ENHANCER_ZONE}"
 
     def format_project_readme(self, project: Dict[str, Any]) -> str:
         """Generate README.md content for a project folder.
@@ -329,16 +343,14 @@ original_project: {primary_project_name}
         created = (project.get("created_at") or "")[:10]
         modified = (project.get("modified_at") or "")[:10]
 
-        content = f"""---
-title: {name}
-type: project
-created: {created}
-modified: {modified}
----
-
-# {name}
-
-"""
+        data = {
+            "asana_gid": str(project.get("gid") or "") or None,
+            "type": "project",
+            "title": name,
+            "created": created or None,
+            "modified": modified or None,
+        }
+        content = f"{render_frontmatter(data)}\n# {name}\n\n"
         if description:
             content += f"{description}\n\n"
         content += "📋 See **INDEX.md** for a complete task overview organized by status.\n\n"

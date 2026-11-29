@@ -31,7 +31,9 @@ Innerhalb einer Phase gilt die Reihenfolge der Tabelle.
 
 ### R17 – Fake-Asana-API für Tests
 
-- [ ] offen
+- [x] erledigt
+
+Erledigt: 2026-11-29, Die Fake-API ersetzt `HTTPAdapter.send` (`fake.install(monkeypatch)`) statt die Sessions des Clients; so bleibt `ReadOnlySession` aktiv. `FakeClock` verhindert echtes Warten.
 
 Grundlage für fast alle folgenden Tests.
 
@@ -53,7 +55,9 @@ Grundlage für fast alle folgenden Tests.
 
 ### R5 – Fehler propagieren statt Teil-Listen zurückgeben
 
-- [ ] offen · Abhängig von: R17
+- [x] erledigt · Abhängig von: R17
+
+Erledigt: 2026-11-29, `AsanaApiError`; Teil-Listen werden nie zurückgegeben. Abweichung bei Attachments: der Task wird geschrieben, im State fehlt aber `asana_modified_at`, sodass der nächste Lauf ihn erneut exportiert; der Fehler steht in `failures`.
 
 **Problem:** `AsanaApiClient._get_paginated()` bricht bei `None` ab und gibt die bisher gesammelten Einträge zurück.
 `get_projects()` liefert bei Fehler `[]`, was als „No projects found“ gemeldet wird. Projekte mit Teildaten gelten als erfolgreich.
@@ -77,7 +81,9 @@ Grundlage für fast alle folgenden Tests.
 
 ### R4 – Globales Rate-Limiting und Retries
 
-- [ ] offen · Abhängig von: R5
+- [x] erledigt · Abhängig von: R5
+
+Erledigt: 2026-11-29, `src/api/rate_limiter.py`, `_send_with_retry()`. 401/403 brechen nur ab, wenn sie von Asana selbst kommen, nicht vom Datei-Speicher. Download-URLs werden nicht geloggt (Signaturen).
 
 **Problem:** `_api_request()` schläft vor jedem Request 0,2 s, aber jeder Worker-Thread für sich (Default 8 Worker → bis ~40 req/s).
 Nach 5 × HTTP 429 wird aufgegeben. 5xx, Timeouts und Verbindungsfehler werden gar nicht wiederholt.
@@ -108,7 +114,9 @@ Zeitabhängige Tests dürfen nicht real schlafen: `time.sleep`/`time.monotonic` 
 
 ### R1 – State regelmäßig und atomar speichern
 
-- [ ] offen · Abhängig von: R17
+- [x] erledigt · Abhängig von: R17
+
+Erledigt: 2026-11-29, Atomares Speichern mit `.bak`, interner Lock, `save_if_due()` im Haupt-Thread nach jedem Task.
 
 **Problem:** `ExportState.save()` wird nur in `AsanaExporter._finalize_export()` aufgerufen und schreibt direkt in die Zieldatei.
 `ExportState.load()` ersetzt eine kaputte Datei still durch einen leeren State. Nach Abbruch oder kaputtem State erzeugt der
@@ -133,7 +141,9 @@ nächste Lauf über `_default_task_path()` → `ensure_unique_path()` Duplikate 
 
 ### R8 – Exit-Codes und Fehlerbericht
 
-- [ ] offen · Abhängig von: R5, R1
+- [x] erledigt · Abhängig von: R5, R1
+
+Erledigt: 2026-11-29, `ExportResult` mit Exit-Codes, `failures` und `api` in der Summary. Eine Task-Liste mit gelöschtem Task (404) zählt als Fehler.
 
 **Problem:** `export_workspace()` gibt `True` zurück, auch wenn Tasks oder Projekte fehlgeschlagen sind. Die Summary enthält nur Zahlen.
 
@@ -152,7 +162,9 @@ nächste Lauf über `_default_task_path()` → `ensure_unique_path()` Duplikate 
 
 ### R9 – Thread-Sicherheit bei Dateinamen und Sessions
 
-- [ ] offen · Abhängig von: R1
+- [x] erledigt · Abhängig von: R1
+
+Erledigt: 2026-11-29, `PathAllocator` (reserviert zusätzlich `INDEX.md`/`README.md`, damit gleichnamige Tasks nicht überschrieben werden), Sessions pro Thread, State nur noch über Methoden.
 
 **Problem:** `ensure_unique_path()` prüft und vergibt nicht atomar. Zwei gleichnamige Tasks, die parallel exportiert werden,
 bekommen denselben Pfad, und einer überschreibt den anderen. `requests.Session` wird von allen Worker-Threads geteilt.
@@ -172,7 +184,9 @@ jede enthält die passende GID.
 
 ### R2 – Vault-relative Pfade und Wiederfinden über die GID
 
-- [ ] offen · Abhängig von: R9
+- [x] erledigt · Abhängig von: R9
+
+Erledigt: 2026-11-29, Relative Pfade, `GidIndex`, `--rebuild-state`. Der Index wird auch ohne State-Eintrag befragt. Dateien mit mehreren Asana-IDs (zusammengeführt) und Konfliktkopien werden nicht zugeordnet.
 
 **Problem:** `export_task()` speichert `str(file_path)` absolut. `_resolve_task_path()` gibt `None` zurück, sobald die Datei
 nicht mehr dort liegt (Vault verschoben, Datei vom User verschoben, oder durch `VaultEnhancer.reorganize_client_files()`).
@@ -195,7 +209,9 @@ Dann entsteht eine neue Datei, und die verschobene wird nie mehr aktualisiert.
 
 ### R3 – Referenzdateien nicht bei jedem Lauf duplizieren
 
-- [ ] offen · Abhängig von: R2
+- [x] erledigt · Abhängig von: R2
+
+Erledigt: 2026-11-29, `reference_files` im State; Frontmatter mit `asana_gid`, `asana_project_gid`, `type: reference` (YAML-Modul folgt mit N2). Archivierung (Punkt 4) kommt mit N1.
 
 **Problem:** `_create_reference_file()` vergibt den Pfad mit `ensure_unique_path()` und speichert nichts im State. Ein Task,
 der in mehreren Projekten liegt, bekommt im zweiten Projekt bei jedem Lauf eine weitere Datei.
@@ -211,7 +227,9 @@ der in mehreren Projekten liegt, bekommt im zweiten Projekt bei jedem Lauf eine 
 
 ### R11a – Unverändert-Prüfung vor dem Detail-Abruf
 
-- [ ] offen · Abhängig von: R2
+- [x] erledigt · Abhängig von: R2
+
+Erledigt: 2026-11-29, Prüfung gegen die Task-Liste vor dem Detail-Abruf, `--full-resync`. Fehlende Dateien werden jetzt neu angelegt.
 
 **Problem:** `export_task()` ruft erst `get_task_details()` auf und prüft danach `_should_update_remote()`. `modified_at` ist aber
 schon in der Task-Liste enthalten (`TASK_OPT_FIELDS` in `get_project_tasks()`). Jeder unveränderte Task kostet einen unnötigen Aufruf.
@@ -230,7 +248,9 @@ schon in der Task-Liste enthalten (`TASK_OPT_FIELDS` in `get_project_tasks()`). 
 
 ### R10 – Bereiche für Enhancer und eigene Notizen
 
-- [ ] offen · Abhängig von: R2 · gemeinsam mit Plan 03/N2 umsetzen
+- [x] erledigt · Abhängig von: R2 · gemeinsam mit Plan 03/N2 umsetzen
+
+Erledigt: 2026-11-29, `src/export/zones.py`, `content_hash()`. Es zählt die jeweils letzte Marker-Stelle, damit zitierte Marker aus Asana nichts stören. Referenzdateien behalten ebenfalls Zonen und `tags`/`related`.
 
 **Problem:** `VaultEnhancer.implement_smart_tagging()` und `implement_relationship_graph()` schreiben in die Task-Dateien.
 Dadurch weicht der Content-Hash ab, und `_is_local_modified()` behandelt jede angereicherte Datei als lokal bearbeitet:
@@ -270,7 +290,9 @@ eine Konfliktkopie. Außerdem überschreibt der Exporter `INDEX.md`, nachdem `im
 
 ### R6 – Attachments robust herunterladen
 
-- [ ] offen · Abhängig von: R4, R9, Plan 01/S5
+- [x] erledigt · Abhängig von: R4, R9, Plan 01/S5
+
+Erledigt: 2026-11-29, Download nach `.part`, Größenprüfung, vault-relative Embeds, Lock pro Attachment. Nach `--rebuild-state` werden Anhänge erneut geladen (neben den alten, mit `_1`), weil ihr State nicht aus den Dateien ableitbar ist.
 
 **Problem:** `download_attachment()` schreibt direkt in die Zieldatei (bei Abbruch bleibt eine Teil-Datei, der nächste Versuch legt
 `_1` an). `AsanaExporter._resolve_attachment()` hält `_attachment_lock` während des ganzen Downloads (alle Downloads laufen seriell).
@@ -290,7 +312,9 @@ zeigen auf eine existierende Datei. Gelöschte lokale Datei wird neu geladen.
 
 ### R7 – Erledigte Tasks aktualisieren
 
-- [ ] offen · Abhängig von: R11a
+- [x] erledigt · Abhängig von: R11a
+
+Erledigt: 2026-11-29, Der Erledigt-Filter gilt nur für Tasks ohne State-Eintrag.
 
 **Problem:** `export_task()` überspringt erledigte Tasks (ohne `--include-completed`) **vor** dem Blick in den State.
 Ein schon exportierter Task, der danach in Asana erledigt wird, bleibt lokal für immer „offen“.
@@ -302,7 +326,9 @@ werden immer normal aktualisiert und zeigen so den neuen Status. Das Verschieben
 
 ### R12 – Konfliktkopie verwaist das Original nicht
 
-- [ ] offen · Abhängig von: R10
+- [x] erledigt · Abhängig von: R10
+
+Erledigt: 2026-11-29, State bleibt beim Original, `asana_modified_at` wird fortgeschrieben (sonst entstünde bei jedem Lauf eine neue Kopie).
 
 **Problem:** Bei `--conflict-policy copy` wird der State auf die Konfliktkopie umgestellt. Das Original wird danach nie mehr
 aktualisiert, und beim nächsten Remote-Update entsteht wieder eine Kopie.
@@ -314,7 +340,9 @@ aktualisiert, und beim nächsten Remote-Update entsteht wieder eine Kopie.
 
 ### R13 – `.gitignore` und Doku korrigieren
 
-- [ ] offen
+- [x] erledigt
+
+Erledigt: 2026-11-29, `.gitignore`-Block und README angepasst.
 
 **Problem:** `AsanaExporter._create_gitignore()` ignoriert `.gitignore` selbst und die State-Datei („regenerated on each run“,
 was falsch ist). Das README empfiehlt, den State für einen vollständigen Neu-Export zu löschen, was Duplikate erzeugt.
@@ -326,7 +354,9 @@ was falsch ist). Das README empfiehlt, den State für einen vollständigen Neu-E
 
 ### R14 – Lokale Datei-Operationen absichern
 
-- [ ] offen
+- [x] erledigt
+
+Erledigt: 2026-11-29, `src/vault/safety.py` (`VaultActions`). Auch `restructure_client_files` sichert; Verschieben und Zusammenführen überschreiben nie. `backup_dir`-Parameter entfernt. `VaultScanner` überspringt `_Reports`, `_Archive`, `_Backups` (aus Plan 03 vorgezogen).
 
 **Problem:** `VaultEnhancer.reorganize_client_files()` verschiebt ohne Dry-Run und ohne Backup. `VaultCleanup.reorganize_by_section()`
 löscht mit `dry_run=False` intern; ohne `backup_dir` gibt es keine Sicherung.
@@ -342,14 +372,18 @@ löscht mit `dry_run=False` intern; ohne `backup_dir` gibt es keine Sicherung.
 
 ### R15 – Veraltetes Beispielskript entfernen
 
-- [ ] offen
+- [x] erledigt
+
+Erledigt: 2026-11-29, `advanced_examples.py` gelöscht.
 
 `advanced_examples.py` nutzt eine API, die es nicht mehr gibt (`AsanaExporter(token, path)`, `exporter.get_projects()`,
 `exporter._save_state()`, `exporter.state["exported_tasks"]`). Datei löschen. Im README eventuelle Verweise entfernen.
 
 ### R16 – Lauf-Sperre und Log-Datei
 
-- [ ] offen · Abhängig von: R1
+- [x] erledigt · Abhängig von: R1
+
+Erledigt: 2026-11-29, `src/export/lock.py`, Log pro Lauf. Unter Windows wird ein vorhandenes Lock immer als aktiv behandelt.
 
 1. Lockfile `<vault>/.asana_export.lock` mit PID und Startzeit. Existiert es und der Prozess lebt (`os.kill(pid, 0)`) → Abbruch
    mit Meldung, Exit 2. Verwaistes Lockfile (Prozess tot) → übernehmen, mit Warnung. Im `finally` entfernen.

@@ -10,10 +10,12 @@ import hashlib
 import logging
 import os
 import shutil
+import threading
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
-from src.config import ATTACHMENT_CHUNK_SIZE, FILENAME_INVALID_CHARS, FILENAME_MAX_LENGTH
+from src.config import ATTACHMENT_CHUNK_SIZE, FILENAME_INVALID_CHARS, FILENAME_MAX_LENGTH, SKIP_FILENAMES
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,11 @@ def get_file_hash(file_path: Path) -> str:
     return sha256.hexdigest()
 
 
+def content_hash(text: str) -> str:
+    """Return the SHA-256 hex-digest of *text* (UTF-8)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def ensure_unique_path(path: Path) -> Path:
     """Return a path that does not yet exist by appending ``_1``, ``_2``, ...
 
@@ -98,6 +105,7 @@ def safe_delete(
     path: Path,
     backup_dir: Optional[Path] = None,
     dry_run: bool = True,
+    expendable: bool = False,
 ) -> bool:
     """Delete *path*, optionally with a backup copy first.
 
@@ -110,6 +118,8 @@ def safe_delete(
         dry_run:    When ``True`` (the default) the deletion is only logged,
                     never performed.  Pass ``dry_run=False`` explicitly to
                     delete for real.
+        expendable: Set for files that need no backup (the tool's own temporary
+                    files) to suppress the warning.
 
     Returns:
         ``True`` if the file was deleted (or would have been in dry_run mode),
@@ -125,11 +135,12 @@ def safe_delete(
 
     # Warn loudly if deleting without a backup
     if backup_dir is None:
-        logger.warning(
-            "Deleting file without backup: %s  "
-            "(pass backup_dir= to safe_delete() to keep a copy)",
-            path,
-        )
+        if not expendable:
+            logger.warning(
+                "Deleting file without backup: %s  "
+                "(pass backup_dir= to safe_delete() to keep a copy)",
+                path,
+            )
     else:
         backup_dir.mkdir(parents=True, exist_ok=True)
         dest = backup_dir / path.name
@@ -148,3 +159,35 @@ def safe_delete(
     except OSError as exc:
         logger.error("Could not delete %s: %s", path, exc)
         return False
+
+
+class PathAllocator:
+    """Hand out file paths that are unique even across threads.
+
+    A returned path neither exists nor has been returned before.  Comparison
+    ignores case and Unicode form (macOS and Windows file systems).
+    """
+
+    def __init__(self) -> None:
+        self._reserved: set = set()
+        self._lock = threading.Lock()
+
+    def allocate(self, path: Path) -> Path:
+        """Reserve and return *path*, adding ``_1``, ``_2``, ... if taken."""
+        with self._lock:
+            candidate, counter = path, 0
+            while self._is_taken(candidate):
+                counter += 1
+                candidate = path.parent / f"{path.stem}_{counter}{path.suffix}"
+            self._reserved.add(self._key(candidate))
+            return candidate
+
+    def _is_taken(self, path: Path) -> bool:
+        # Project index files are written later and must not be taken by tasks
+        if path.name.casefold() in {name.casefold() for name in SKIP_FILENAMES}:
+            return True
+        return path.exists() or self._key(path) in self._reserved
+
+    @staticmethod
+    def _key(path: Path) -> str:
+        return unicodedata.normalize("NFC", str(path)).casefold()

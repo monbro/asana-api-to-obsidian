@@ -15,9 +15,10 @@ Vault cleanup operations.
   - find_files.py                (read-only: list vault files)
 
 All destructive methods default to ``dry_run=True``.  Pass ``dry_run=False``
-only when you have reviewed what will be changed.  Every file deletion goes
-through ``safe_delete()`` from ``src.utils.files`` — the only place in the
-codebase allowed to call ``Path.unlink()``.
+only when you have reviewed what will be changed.  Real changes are backed up to
+``<vault>/_Backups/`` and listed in ``<vault>/_Reports/`` (``VaultActions``).
+Every file deletion goes through ``safe_delete()`` from ``src.utils.files`` —
+the only place in the codebase allowed to call ``Path.unlink()``.
 
 Asana itself is never changed.  ``write_asana_cleanup_proposal()`` writes a
 local report that the user works through by hand in the Asana web UI.
@@ -25,7 +26,6 @@ local report that the user works through by hand in the Asana web UI.
 
 import logging
 import re
-import shutil
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +33,8 @@ from typing import Dict, List, Optional, Tuple
 
 from src.api.client import AsanaApiClient
 from src.export.state import ExportState
-from src.utils.files import ensure_unique_path, safe_delete, sanitize_filename
+from src.utils.files import ensure_unique_path, sanitize_filename
+from src.vault.safety import VaultActions
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ class VaultCleanup:
 
         # Destructive operations (require dry_run=False)
         cleanup.move_files(file_list, destination, dry_run=False)
-        cleanup.delete_files(file_list, dry_run=False, backup_dir=Path("./backup"))
+        cleanup.delete_files(file_list, dry_run=False)
 
     The optional ``api`` parameter is only required for methods that read from
     the Asana API (``analyze_clients_api``, ``show_problem_sections_api``).
@@ -348,36 +349,28 @@ class VaultCleanup:
                 logger.info("[DRY RUN] Would move: %s → %s", f.name, destination)
             return 0
 
-        destination.mkdir(parents=True, exist_ok=True)
+        actions = VaultActions(self.vault_path)
         moved = 0
         for f in files:
-            target = destination / f.name
             try:
-                shutil.move(str(f), str(target))
+                actions.move(f, destination)
                 logger.info("Moved: %s → %s", f.name, destination.name)
                 moved += 1
-            except Exception as exc:
+            except (OSError, ValueError) as exc:
                 logger.error("Could not move %s: %s", f.name, exc)
 
         if create_index and moved:
-            self._create_folder_index(destination)
+            self._create_folder_index(destination, actions)
 
         logger.info("Moved %d/%d files to %s.", moved, len(files), destination.name)
         return moved
 
-    def delete_files(
-        self,
-        files: List[Path],
-        dry_run: bool = True,
-        backup_dir: Optional[Path] = None,
-    ) -> int:
-        """Delete *files* from the vault.
+    def delete_files(self, files: List[Path], dry_run: bool = True) -> int:
+        """Delete *files* from the vault (after backing them up).
 
         Args:
-            files:      List of ``Path`` objects to delete.
-            dry_run:    When ``True`` (default), only log what would happen.
-            backup_dir: If provided, copy each file here before deleting.
-                        Directory is created if absent.
+            files:   List of ``Path`` objects to delete.
+            dry_run: When ``True`` (default), only log what would happen.
 
         Returns:
             Number of files actually deleted (0 in dry-run mode).
@@ -386,15 +379,16 @@ class VaultCleanup:
             for f in files:
                 logger.info("[DRY RUN] Would delete: %s", f)
             return 0
+        return self._delete(files, VaultActions(self.vault_path))
 
-        if backup_dir:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-
+    def _delete(self, files: List[Path], actions: VaultActions) -> int:
         deleted = 0
         for f in files:
-            if safe_delete(f, backup_dir=backup_dir, dry_run=False):
-                deleted += 1
-
+            try:
+                if actions.remove(f):
+                    deleted += 1
+            except (OSError, ValueError) as exc:
+                logger.error("Could not delete %s: %s", f, exc)
         logger.info("Deleted %d/%d files.", deleted, len(files))
         return deleted
 
@@ -406,7 +400,6 @@ class VaultCleanup:
         self,
         project_name: str = "Clients",
         dry_run: bool = True,
-        backup_dir: Optional[Path] = None,
     ) -> int:
         """Group individual task files by their Section field into merged files.
 
@@ -417,7 +410,6 @@ class VaultCleanup:
         Args:
             project_name: Sub-folder to reorganise.
             dry_run:      When ``True`` (default), logs what would change.
-            backup_dir:   If provided, originals are backed up before deletion.
 
         Returns:
             Number of merged output files created (0 in dry-run mode).
@@ -441,28 +433,27 @@ class VaultCleanup:
                 )
             return 0
 
-        if backup_dir:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-
+        actions = VaultActions(self.vault_path)
         created = 0
         for section, items in sorted(by_section.items()):
             if len(items) < 2:
                 continue  # No benefit merging a single item
             merged_title = sanitize_filename(section)
-            merged_path = folder / f"{merged_title}.md"
+            # Never overwrite: the section may be named like one of the files
+            merged_path = ensure_unique_path(folder / f"{merged_title}.md")
             lines = [f"# {section}", "", f"_Merged from {len(items)} tasks_", ""]
             for i, item in enumerate(items, start=1):
                 lines += [f"## Item {i}: {item['title']}", "", item["content"], ""]
-            merged_path.write_text("\n".join(lines), encoding="utf-8")
+            actions.overwrite(merged_path, "\n".join(lines))
             logger.info("Created merged file: %s (%d items).", merged_path.name, len(items))
 
             # Delete original component files
             originals = [item["file"] for item in items]
-            self.delete_files(originals, dry_run=False, backup_dir=backup_dir)
+            self._delete(originals, actions)
             created += 1
 
         if created:
-            self._update_project_index(project_name)
+            self._update_project_index(project_name, actions)
 
         logger.info("reorganize_by_section: created %d merged files.", created)
         return created
@@ -475,7 +466,6 @@ class VaultCleanup:
         self,
         project_name: str = "Clients",
         dry_run: bool = True,
-        backup_dir: Optional[Path] = None,
     ) -> int:
         """Parse and re-categorise ``## Item`` blocks inside merged client files.
 
@@ -488,13 +478,13 @@ class VaultCleanup:
         Args:
             project_name: Sub-folder to process.
             dry_run:      When ``True`` (default), logs what would change.
-            backup_dir:   If provided, original files are backed up first.
 
         Returns:
             Number of files restructured (0 in dry-run mode).
         """
         folder = self.vault_path / project_name
         processed = 0
+        actions = VaultActions(self.vault_path)
 
         for md_file in sorted(folder.glob("*.md")):
             if md_file.name in ("INDEX.md", "README.md"):
@@ -513,11 +503,7 @@ class VaultCleanup:
                 )
                 continue
 
-            if backup_dir:
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(md_file), str(backup_dir / md_file.name))
-
-            md_file.write_text(new_content, encoding="utf-8")
+            actions.overwrite(md_file, new_content)
             processed += 1
             logger.info("Restructured: %s", md_file.name)
 
@@ -690,7 +676,7 @@ class VaultCleanup:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _create_folder_index(self, folder: Path) -> None:
+    def _create_folder_index(self, folder: Path, actions: VaultActions) -> None:
         """Write a simple INDEX.md listing all .md files in *folder*."""
         files = sorted(folder.glob("*.md"))
         lines = [f"# {folder.name}", "", f"_{len(files)} items_", ""]
@@ -700,14 +686,14 @@ class VaultCleanup:
             stem = f.stem
             lines.append(f"- [[{stem}]]")
         lines.append(f"\n_Last updated: {datetime.now().strftime('%Y-%m-%d')}_")
-        (folder / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
+        actions.overwrite(folder / "INDEX.md", "\n".join(lines))
         logger.debug("Created INDEX.md for %s.", folder.name)
 
-    def _update_project_index(self, project_name: str) -> None:
+    def _update_project_index(self, project_name: str, actions: VaultActions) -> None:
         """Regenerate the INDEX.md for *project_name* after structural changes."""
         folder = self.vault_path / project_name
         if folder.exists():
-            self._create_folder_index(folder)
+            self._create_folder_index(folder, actions)
 
     def _categorise_items(
         self, items: List[Dict]

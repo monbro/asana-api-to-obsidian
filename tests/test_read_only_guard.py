@@ -15,6 +15,7 @@ import requests
 from src.api import client as client_module
 from src.export.state import ExportState
 from src.vault.cleanup import VaultCleanup
+from tests.fakes.fake_asana import FakeClock
 
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,7 +28,7 @@ def no_network():
         requests.adapters.HTTPAdapter,
         "send",
         side_effect=AssertionError("network access attempted"),
-    ) as send, patch("src.api.client.time.sleep"):
+    ) as send, patch("src.api.rate_limiter.time", FakeClock()):
         yield send
 
 
@@ -94,10 +95,12 @@ def test_token_not_in_logs(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.DEBUG), patch.object(
         requests.Session, "request", return_value=response
     ):
-        assert client._api_request("users/me") is None
+        with pytest.raises(client_module.AsanaAuthError) as error:
+            client._api_request("users/me")
 
     assert caplog.records
     assert token not in caplog.text
+    assert token not in str(error.value)
 
 
 # ---------------------------------------------------------------------------

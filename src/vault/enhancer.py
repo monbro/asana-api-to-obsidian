@@ -18,6 +18,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from src.export.frontmatter import parse_frontmatter, render_frontmatter
+from src.export.zones import set_zone, strip_zones
+from src.vault.safety import VaultActions
 from src.vault.scanner import VaultScanner
 from src.utils.files import sanitize_filename
 
@@ -232,13 +235,16 @@ class VaultEnhancer:
     # CATEGORY 7: CLIENT FILE REORGANIZATION
     # ------------------------------------------------------------------
 
-    def reorganize_client_files(self) -> None:
+    def reorganize_client_files(self, dry_run: bool = True) -> None:
         """7: Move generic client files into per-client folders when matchable.
 
         The method only processes markdown files directly in ``Clients/`` with
         generic names like ``Agenda_12.md``, ``Sessions_3.md``, ``Workspace.md``.
         Files for which no client can be determined remain untouched.
+        With ``dry_run`` (default) the moves are only logged.  Real moves are
+        backed up to ``_Backups/`` and listed in ``_Reports/``.
         """
+        actions = VaultActions(self.vault_path)
         logger.info("CATEGORY 7: Client File Reorganization")
         clients_dir = self.vault_path / "Clients"
         if not clients_dir.exists() or not clients_dir.is_dir():
@@ -263,15 +269,18 @@ class VaultEnhancer:
                 continue
 
             client_dir = clients_dir / sanitize_filename(target_client)
-            client_dir.mkdir(exist_ok=True)
-            target_path = self._unique_target_path(client_dir / file_path.name)
-            file_path.rename(target_path)
+            if dry_run:
+                logger.info(
+                    "[DRY RUN] Would move %s -> %s/", file_path.name, client_dir.name
+                )
+                continue
+            target_path = actions.move(file_path, client_dir)
             moved += 1
             changed_folders.add(client_dir)
             logger.debug("Moved %s -> %s", file_path.name, target_path)
 
         for folder in sorted(changed_folders):
-            self._write_client_folder_index(folder)
+            self._write_client_folder_index(folder, actions)
 
         logger.info(
             "Reorganized client files: moved=%d, unmatched=%d, client_folders=%d",
@@ -401,19 +410,9 @@ class VaultEnhancer:
             return best_name
         return None
 
-    def _unique_target_path(self, target_path: Path) -> Path:
-        if not target_path.exists():
-            return target_path
-        stem = target_path.stem
-        suffix = target_path.suffix
-        counter = 2
-        while True:
-            candidate = target_path.with_name(f"{stem}_{counter}{suffix}")
-            if not candidate.exists():
-                return candidate
-            counter += 1
-
-    def _write_client_folder_index(self, client_dir: Path) -> None:
+    def _write_client_folder_index(
+        self, client_dir: Path, actions: VaultActions
+    ) -> None:
         files = sorted(
             [p for p in client_dir.glob("*.md") if p.name != "INDEX.md"],
             key=lambda p: p.name.lower(),
@@ -426,36 +425,35 @@ class VaultEnhancer:
                 note = file_path.stem
                 lines.append(f"- [[{note}|{file_path.name}]]")
         lines += ["", f"Zuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}"]
-        (client_dir / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
+        actions.overwrite(client_dir / "INDEX.md", "\n".join(lines))
 
     # ------------------------------------------------------------------
     # Private: tagging helpers
     # ------------------------------------------------------------------
 
     def _add_tags_to_file(self, file_path: Path, tags: List[str]) -> str:
-        """Add tag list to the task file and return the updated content."""
+        """Return the file content with *tags* added to the frontmatter."""
         content = file_path.read_text(encoding="utf-8")
-        if not tags:
+        data, body = parse_frontmatter(content)
+        if not data and content.startswith("---\n"):
+            logger.warning("Unreadable frontmatter, not tagging %s.", file_path)
             return content
-        tags_str = " ".join(tags)
-        # Replace existing tags before the Raw Asana block
-        if "**Tags**:" in content and "**Tags**:" in content.split("Raw Asana Data")[0]:
-            content = re.sub(r"(\n\*\*Tags\*\*:) [^\n]*", f"\\1 {tags_str}", content)
-        else:
-            for marker in ("## Custom Fields", "## Attachments", "## 📋 Subtasks", "## Timeline"):
-                pos = content.find(marker)
-                if pos != -1:
-                    line_start = content.rfind("\n", 0, pos) + 1
-                    content = content[:line_start] + f"**Tags**: {tags_str}\n\n" + content[line_start:]
-                    break
-        return content
+        current = data.get("tags") or []
+        if isinstance(current, str):
+            current = [current]
+        new = sorted({t.lstrip("#") for t in tags} - set(current))
+        if not new:
+            return content
+        data["tags"] = current + new
+        return render_frontmatter(data) + body
 
     # ------------------------------------------------------------------
     # Private: relationship graph
     # ------------------------------------------------------------------
 
     def _find_related_items(self, task: Dict, min_similarity: float = 0.3) -> List[Dict]:
-        kw = self._extract_keywords(task["title"] + " " + task["content"])
+        body = strip_zones(parse_frontmatter(task["content"])[1])
+        kw = self._extract_keywords(task["title"] + " " + body)
         related = []
         for other in self.tasks:
             if other["path"] == task["path"]:
@@ -478,17 +476,21 @@ class VaultEnhancer:
         return set(w for w in words if w not in stop and len(w) > 3)
 
     def _add_relationship_links(self, file_path: Path, related: List[Dict]) -> int:
+        """Write *related* into the enhancer zone and the ``related`` field."""
         content = file_path.read_text(encoding="utf-8")
-        if "## 🔗 Related Items" in content or "## Related Items" in content:
-            return 0
-        section = "\n## 🔗 Related Items\n\n"
+        section = "## 🔗 Related Items\n\n"
         for item in related:
             link = item["filename"].replace(".md", "")
             section += f"- [[{link}|{item['title']}]] ({item['project']})\n"
-        pos = content.find("<details>")
-        if pos == -1:
-            pos = len(content)
-        new_content = content[:pos] + section + "\n" + content[pos:]
+        new_content = set_zone(content, "enhancer", section)
+        data, body = parse_frontmatter(new_content)
+        if data:
+            data["related"] = [
+                f"[[{item['filename'].replace('.md', '')}]]" for item in related
+            ]
+            new_content = render_frontmatter(data) + body
+        if new_content == content:
+            return 0
         file_path.write_text(new_content, encoding="utf-8")
         return 1
 
@@ -500,7 +502,7 @@ class VaultEnhancer:
         for t in tasks:
             grouped[t["context"]].append(t)
         lines = [
-            f"# {project_name} - Index",
+            "## 🧭 Overview",
             "",
             f"📊 **{len(tasks)} Items** | Last Updated: {datetime.now().strftime('%Y-%m-%d')}",
             "",
@@ -521,7 +523,11 @@ class VaultEnhancer:
                     fname = t["filename"].replace(".md", "")
                     lines.append(f"- [[{fname}|{t['title']}]]")
                 lines.append("")
-        index_path.write_text("\n".join(lines), encoding="utf-8")
+        # Only the enhancer zone: the rest belongs to the exporter
+        content = index_path.read_text(encoding="utf-8")
+        index_path.write_text(
+            set_zone(content, "enhancer", "\n".join(lines)), encoding="utf-8"
+        )
         return 1
 
     # ------------------------------------------------------------------

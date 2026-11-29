@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from src.export.formatter import MarkdownFormatter
+from src.export.frontmatter import parse_frontmatter
 from tests.conftest import make_task
 
 
@@ -17,7 +18,7 @@ class TestFormatTaskMarkdown:
     def test_h1_title(self, fmt: MarkdownFormatter) -> None:
         task = make_task(name="My Task")
         md = fmt.format_task_markdown(task, "Clients")
-        assert md.startswith("# My Task")
+        assert parse_frontmatter(md)[1].startswith("# My Task")
 
     def test_pending_status_icon(self, fmt: MarkdownFormatter) -> None:
         task = make_task(completed=False)

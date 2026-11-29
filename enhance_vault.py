@@ -71,6 +71,14 @@ def main() -> None:
         action="store_true",
         help="Enable debug-level logging.",
     )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help=(
+            "Really move files (client_file_reorganization). Without it the "
+            "moves are only listed."
+        ),
+    )
     args = parser.parse_args()
 
     configure_logging(logging.DEBUG if args.debug else logging.INFO)
@@ -93,7 +101,9 @@ def main() -> None:
         "client_templates": enhancer.create_client_templates,
         "personal_dashboard": enhancer.create_personal_dashboard,
         "search_discovery": enhancer.create_search_discovery_tools,
-        "client_file_reorganization": enhancer.reorganize_client_files,
+        "client_file_reorganization": lambda: enhancer.reorganize_client_files(
+            dry_run=not args.apply
+        ),
     }
 
     if args.category and args.client_categories:

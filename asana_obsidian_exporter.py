@@ -24,13 +24,24 @@ import argparse
 import logging
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from src.config import ExporterSettings
-from src.export.exporter import AsanaExporter
-from src.utils.logging_config import configure_logging
+from src.config import RATE_LIMIT_REQUESTS_PER_MINUTE, ExporterSettings
+from src.export.exporter import AsanaExporter, ExportResult
+from src.export.lock import LockedError, RunLock
+from src.export.state import StateCorruptError
+from src.utils.logging_config import close_log_file, configure_logging, rotate_logs
+
+
+EXIT_CODES = {
+    ExportResult.OK: 0,
+    ExportResult.PARTIAL: 1,
+    ExportResult.FATAL: 2,
+    ExportResult.INTERRUPTED: 130,
+}
 
 
 def main() -> None:
@@ -88,13 +99,34 @@ def main() -> None:
     parser.add_argument(
         "--max-workers",
         type=int,
-        default=8,
-        help="Maximum worker threads for bounded concurrency (default: 8).",
+        default=4,
+        help="Maximum worker threads for bounded concurrency (default: 4).",
+    )
+    parser.add_argument(
+        "--requests-per-minute",
+        type=int,
+        default=RATE_LIMIT_REQUESTS_PER_MINUTE,
+        help=(
+            "Global limit for Asana requests "
+            f"(default: {RATE_LIMIT_REQUESTS_PER_MINUTE})."
+        ),
+    )
+    parser.add_argument(
+        "--full-resync",
+        action="store_true",
+        help="Rewrite all tasks even if unchanged; files stay where they are.",
+    )
+    parser.add_argument(
+        "--rebuild-state",
+        action="store_true",
+        help="Discard the state file and rebuild it from the files in the vault.",
+    )
+    parser.add_argument(
+        "--no-frontmatter",
+        action="store_true",
+        help="Do not write YAML frontmatter into task files.",
     )
     args = parser.parse_args()
-
-    level = logging.DEBUG if args.debug else logging.INFO
-    configure_logging(level)
 
     token = args.token or os.getenv("ASANA_TOKEN")
     if not token:
@@ -112,9 +144,41 @@ def main() -> None:
         include_completed=args.include_completed,
         completed_within_days=args.completed_days,
         max_workers=args.max_workers,
+        requests_per_minute=args.requests_per_minute,
+        frontmatter=not args.no_frontmatter,
+        full_resync=args.full_resync,
+        rebuild_state=args.rebuild_state,
     )
-    exporter = AsanaExporter(settings)
-    sys.exit(0 if exporter.export_workspace() else 1)
+    settings.vault_path.mkdir(parents=True, exist_ok=True)
+    try:
+        with RunLock(settings.vault_path):
+            sys.exit(EXIT_CODES[_run(settings)])
+    except LockedError as exc:
+        print(f"Ein anderer Export läuft bereits. {exc}", file=sys.stderr)
+        sys.exit(EXIT_CODES[ExportResult.FATAL])
+
+
+def _run(settings: ExporterSettings) -> ExportResult:
+    """Run one export with its own log file."""
+    log_folder = settings.vault_path / "_Reports" / "logs"
+    handler = configure_logging(
+        logging.DEBUG if settings.debug else logging.INFO,
+        log_file=log_folder / f"export-{datetime.now():%Y%m%d-%H%M%S}.log",
+    )
+    try:
+        rotate_logs(log_folder)
+        try:
+            exporter = AsanaExporter(settings)
+        except StateCorruptError as exc:
+            logging.error("%s", exc)
+            print(
+                "State-Datei beschädigt. Mit --rebuild-state neu aufbauen.",
+                file=sys.stderr,
+            )
+            return ExportResult.FATAL
+        return exporter.export_workspace()
+    finally:
+        close_log_file(handler)
 
 
 if __name__ == "__main__":

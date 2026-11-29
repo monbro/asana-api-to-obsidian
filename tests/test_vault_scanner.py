@@ -126,3 +126,19 @@ class TestVaultScannerUnreadableFile:
         tasks = scanner.scan_vault()
         # bad.md is either present with empty content or skipped; no crash
         assert isinstance(tasks, list)
+
+
+def test_frontmatter_takes_precedence(tmp_vault: Path) -> None:
+    (tmp_vault / "P").mkdir()
+    _write_task(
+        tmp_vault / "P",
+        "T.md",
+        "---\ndue: 2026-03-01\nassignee: Alice\nsection: Now\n"
+        "custom_fields:\n  Stage: Lead\n  Empty: null\n---\n"
+        "# T\n\n- **Section**: Old\n",
+    )
+    [task] = VaultScanner(tmp_vault).scan_vault()
+    assert (task["due_date"], task["assignee"], task["section"]) == (
+        "2026-03-01", "Alice", "Now",
+    )
+    assert task["custom_fields"] == [("Stage", "Lead")]

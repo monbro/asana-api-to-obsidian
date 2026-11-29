@@ -5,38 +5,41 @@ Asana REST API client.
 ``HEAD`` are ever sent, enforced by ``ReadOnlySession``.
 
 Pure HTTP layer: knows nothing about markdown formatting, vault paths, or
-export orchestration.  Every method returns parsed JSON dicts / lists or
-``None`` / ``[]`` on failure so callers never need to handle exceptions.
+export orchestration.  Failures raise ``AsanaApiError`` (``AsanaAuthError`` for
+401/403 from Asana), so that missing data is never mistaken for empty data.
 
-All requests are rate-limited by sleeping ``RATE_LIMIT_DELAY`` seconds before
-each call to stay within Asana's Free Tier limits.
+All requests share one ``RateLimiter``.  Transient errors (429, 5xx, timeouts,
+connection errors) are retried.
 """
 
 import logging
 import os
-import time
+import random
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 import requests
 
+from src.api.rate_limiter import RateLimiter
 from src.config import (
     ASANA_BASE_URL,
     ATTACHMENT_CHUNK_SIZE,
     CONTENT_TYPE_MAP,
     HEAD_REQUEST_TIMEOUT,
+    MAX_CONCURRENT_REQUESTS,
     PAGE_SIZE_MAX,
-    RATE_LIMIT_BACKOFF_BASE,
-    RATE_LIMIT_BACKOFF_MAX,
-    RATE_LIMIT_DELAY,
-    RATE_LIMIT_MAX_RETRIES,
+    RATE_LIMIT_REQUESTS_PER_MINUTE,
     REQUEST_TIMEOUT_SECONDS,
+    RETRY_BACKOFF_BASE,
+    RETRY_BACKOFF_MAX,
+    RETRY_MAX_ATTEMPTS,
     STORY_OPT_FIELDS,
     SUBTASK_OPT_FIELDS,
     TASK_OPT_FIELDS,
 )
-from src.utils.files import ensure_unique_path, sanitize_filename
+from src.utils.files import ensure_unique_path, safe_delete, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +47,8 @@ ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD"})
 
 # The only host that ever receives the access token
 _ASANA_HOST = "app.asana.com"
+
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
 class AsanaWriteBlockedError(RuntimeError):
@@ -55,6 +60,21 @@ def _ensure_read_only(method: str) -> None:
         raise AsanaWriteBlockedError(
             f"HTTP {method.upper()} is blocked: this tool only reads from Asana."
         )
+
+
+class AsanaApiError(RuntimeError):
+    """A request failed for good (after all retries)."""
+
+    def __init__(
+        self, message: str, endpoint: str, status: Optional[int] = None
+    ) -> None:
+        super().__init__(message)
+        self.endpoint = endpoint
+        self.status = status
+
+
+class AsanaAuthError(AsanaApiError):
+    """Asana rejected the token (401/403). The whole run should stop."""
 
 
 class ReadOnlySession(requests.Session):
@@ -87,9 +107,9 @@ class AsanaApiClient:
 
     Responsibilities:
     - Session management (Bearer token auth)
-    - Rate limiting (sleep before every request)
+    - Rate limiting and retries (shared by all threads)
     - Pagination (follow next_page.offset tokens)
-    - Error handling (log + return None/[] on failure)
+    - Error handling (log + raise ``AsanaApiError``)
     - Attachment downloading (streaming with deduplication)
 
     Not responsible for:
@@ -98,113 +118,184 @@ class AsanaApiClient:
     - Export state management
     """
 
-    def __init__(self, token: str) -> None:
+    def __init__(
+        self, token: str, requests_per_minute: int = RATE_LIMIT_REQUESTS_PER_MINUTE
+    ) -> None:
         """Initialise with an Asana Personal Access Token.
 
         Args:
             token: Asana PAT (starts with ``1/``).
+            requests_per_minute: Global rate limit for this client.
         """
-        self._session = ReadOnlySession()
-        # Attachment files live on third-party storage: no token there
-        self._download_session = ReadOnlySession()
-        self._session.headers.update(
-            {
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/json",
-            }
-        )
+        self._limiter = RateLimiter(requests_per_minute, MAX_CONCURRENT_REQUESTS)
+        self._stats = {"requests": 0, "retries": 0, "rate_limited": 0}
+        self._stats_lock = threading.Lock()
+        self._token = token
+        # requests.Session is not thread-safe: one pair of sessions per thread
+        self._local = threading.local()
         # Cached after the first call to get_workspace_id()
         self._workspace_id: Optional[str] = None
 
     # ------------------------------------------------------------------
+    # Sessions
+    # ------------------------------------------------------------------
+
+    @property
+    def _session(self) -> ReadOnlySession:
+        """This thread's authenticated session for the Asana API."""
+        if not hasattr(self._local, "session"):
+            session = ReadOnlySession()
+            session.headers.update(
+                {
+                    "Authorization": f"Bearer {self._token}",
+                    "Accept": "application/json",
+                }
+            )
+            self._local.session = session
+        return self._local.session
+
+    @property
+    def _download_session(self) -> ReadOnlySession:
+        """This thread's session without token: attachments live elsewhere."""
+        if not hasattr(self._local, "download_session"):
+            self._local.download_session = ReadOnlySession()
+        return self._local.download_session
+
+    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    @property
+    def stats(self) -> Dict[str, int]:
+        """Counters: requests sent, retries and 429 responses."""
+        with self._stats_lock:
+            return dict(self._stats)
+
+    def _count(self, key: str) -> None:
+        with self._stats_lock:
+            self._stats[key] += 1
+
+    def _send_with_retry(
+        self,
+        session: ReadOnlySession,
+        method: str,
+        url: str,
+        label: str,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Send one request, retrying transient errors.
+
+        *label* names the request in logs and errors.  URLs are never logged
+        because download URLs carry signatures.
+
+        Raises:
+            AsanaAuthError: 401/403 from Asana itself.
+            AsanaApiError:  Any other final failure.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            status: Optional[int] = None
+            retry_after: Optional[str] = None
+            try:
+                with self._limiter.slot():
+                    self._count("requests")
+                    response = session.request(method, url, **kwargs)
+                status = response.status_code
+                if status in _RETRY_STATUSES:
+                    retry_after = response.headers.get("Retry-After")
+                    problem = f"HTTP {status}"
+                    response.close()
+                else:
+                    response.raise_for_status()
+                    return response
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+                problem = type(exc).__name__
+            except requests.exceptions.RequestException as exc:
+                self._fail(session, label, exc, status)
+
+            if status == 429:
+                self._count("rate_limited")
+            if attempt >= RETRY_MAX_ATTEMPTS:
+                message = f"{label}: {problem} after {attempt} attempts"
+                logger.error("API request failed: %s", message)
+                raise AsanaApiError(message, label, status)
+
+            wait = self._retry_wait(retry_after, attempt)
+            self._count("retries")
+            logger.warning(
+                "%s on %s (attempt %d/%d). Retrying in %.1fs.",
+                problem, label, attempt, RETRY_MAX_ATTEMPTS, wait,
+            )
+            if status == 429:
+                self._limiter.pause(wait)  # slows down every thread
+            else:
+                self._limiter.sleep(wait)
+
+    def _fail(
+        self,
+        session: ReadOnlySession,
+        label: str,
+        exc: requests.exceptions.RequestException,
+        status: Optional[int],
+    ) -> None:
+        """Log and raise the error for a request that must not be retried."""
+        response = getattr(exc, "response", None)
+        if status is None and response is not None:
+            status = response.status_code
+        detail = f"HTTP {status}" if status else type(exc).__name__
+        if response is not None:
+            try:
+                detail += f" ({response.json()['errors'][0]['message']})"
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                pass
+        message = f"{label}: {detail}"
+        logger.error("API request failed: %s", message)
+        # A 403 from third-party file storage says nothing about the token
+        is_auth = status in (401, 403) and session is self._session
+        error = AsanaAuthError if is_auth else AsanaApiError
+        raise error(message, label, status if isinstance(status, int) else None)
+
+    @staticmethod
+    def _retry_wait(retry_after: Optional[str], attempt: int) -> float:
+        if retry_after:
+            try:
+                return max(0.0, float(retry_after))
+            except ValueError:
+                pass
+        backoff = RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+        return min(RETRY_BACKOFF_MAX, backoff * random.uniform(0.8, 1.2))
 
     def _api_request(
         self,
         endpoint: str,
         method: str = "GET",
         params: Optional[Dict[str, Any]] = None,
-        stream: bool = False,
-    ) -> Optional[Any]:
-        """Make a single API request with rate limiting.
+    ) -> Any:
+        """Make a single API request and return the parsed JSON.
 
         Args:
             endpoint: Path relative to the API base URL (e.g. ``"users/me"``).
             method:   ``"GET"`` (default) or ``"HEAD"``.
             params:   URL query parameters.
-            stream:   When True the raw ``requests.Response`` is returned so
-                      the caller can stream the body.
-
-        Returns:
-            Parsed JSON dict (or list), the raw ``Response`` object when
-            ``stream=True``, or ``None`` on any error.
 
         Raises:
             AsanaWriteBlockedError: For any method that is not read-only.
+            AsanaApiError: When the request fails for good.
         """
         _ensure_read_only(method)
-        url = f"{ASANA_BASE_URL}/{endpoint}"
-        attempts = 0
-
-        while True:
-            time.sleep(RATE_LIMIT_DELAY)
-            try:
-                response = self._session.request(
-                    method,
-                    url,
-                    params=params,
-                    stream=stream,
-                    timeout=REQUEST_TIMEOUT_SECONDS,
-                )
-                if response.status_code == 429:
-                    attempts += 1
-                    if attempts > RATE_LIMIT_MAX_RETRIES:
-                        logger.error(
-                            "Rate limit exceeded for %s after %d retries.",
-                            endpoint,
-                            RATE_LIMIT_MAX_RETRIES,
-                        )
-                        return None
-
-                    retry_after = response.headers.get("Retry-After")
-                    sleep_time = None
-                    if retry_after:
-                        try:
-                            sleep_time = float(retry_after)
-                        except ValueError:
-                            sleep_time = None
-                    if sleep_time is None:
-                        sleep_time = min(
-                            RATE_LIMIT_BACKOFF_MAX,
-                            RATE_LIMIT_BACKOFF_BASE * (2 ** (attempts - 1)),
-                        )
-
-                    logger.warning(
-                        "Rate limited on %s (attempt %d/%d). Sleeping %.2fs.",
-                        endpoint,
-                        attempts,
-                        RATE_LIMIT_MAX_RETRIES,
-                        sleep_time,
-                    )
-                    time.sleep(sleep_time)
-                    continue
-
-                response.raise_for_status()
-                if stream:
-                    return response
-                return response.json()
-
-            except requests.exceptions.RequestException as exc:
-                logger.error("API request failed for %s: %s", endpoint, exc)
-                # Attempt to log the response body for diagnostics.
-                # Replaced bare `except:` with specific exceptions.
-                if hasattr(exc, "response") and exc.response is not None:
-                    try:
-                        logger.error("Response body: %s", exc.response.json())
-                    except (ValueError, AttributeError):
-                        pass
-                return None
+        response = self._send_with_retry(
+            self._session,
+            method,
+            f"{ASANA_BASE_URL}/{endpoint}",
+            label=endpoint,
+            params=params,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise AsanaApiError(f"{endpoint}: invalid JSON response", endpoint) from exc
 
     def _get_paginated(
         self, endpoint: str, params: Optional[Dict[str, Any]] = None
@@ -217,6 +308,9 @@ class AsanaApiClient:
 
         Returns:
             Flat list of all result dicts across all pages.
+
+        Raises:
+            AsanaApiError: If any page fails; partial lists are never returned.
         """
         results: List[Dict] = []
         params = dict(params or {})
@@ -225,7 +319,7 @@ class AsanaApiClient:
         while True:
             response = self._api_request(endpoint, params=params)
             if not response or "data" not in response:
-                break
+                raise AsanaApiError(f"{endpoint}: response without data", endpoint)
 
             results.extend(response["data"])
 
@@ -242,12 +336,15 @@ class AsanaApiClient:
     # Read endpoints
     # ------------------------------------------------------------------
 
-    def get_user_info(self) -> Optional[Dict]:
-        """Return the authenticated user object or ``None``."""
-        response = self._api_request("users/me")
-        if response and "data" in response:
-            return response["data"]
-        return None
+    def _get_data(self, endpoint: str, params: Optional[Dict[str, Any]] = None) -> Dict:
+        response = self._api_request(endpoint, params=params)
+        if not response or "data" not in response:
+            raise AsanaApiError(f"{endpoint}: response without data", endpoint)
+        return response["data"]
+
+    def get_user_info(self) -> Dict:
+        """Return the authenticated user object."""
+        return self._get_data("users/me")
 
     def get_workspace_id(self) -> Optional[str]:
         """Return the first workspace GID for the authenticated user.
@@ -257,7 +354,7 @@ class AsanaApiClient:
         if self._workspace_id:
             return self._workspace_id
         user = self.get_user_info()
-        if user and user.get("workspaces"):
+        if user.get("workspaces"):
             self._workspace_id = user["workspaces"][0].get("gid")
             logger.debug(
                 "Using workspace: %s (%s)",
@@ -271,8 +368,7 @@ class AsanaApiClient:
         logger.info("Fetching all projects...")
         workspace_id = self.get_workspace_id()
         if not workspace_id:
-            logger.error("Could not determine workspace ID.")
-            return []
+            raise AsanaApiError("Could not determine workspace ID.", "users/me")
         projects = self._get_paginated(
             "projects",
             {
@@ -292,13 +388,13 @@ class AsanaApiClient:
         )
 
     def get_task_details(self, task_id: str) -> Optional[Dict]:
-        """Return the full task object for *task_id*, or ``None``."""
-        response = self._api_request(
-            f"tasks/{task_id}", params={"opt_fields": TASK_OPT_FIELDS}
-        )
-        if response and "data" in response:
-            return response["data"]
-        return None
+        """Return the full task object, or ``None`` if the task no longer exists."""
+        try:
+            return self._get_data(f"tasks/{task_id}", {"opt_fields": TASK_OPT_FIELDS})
+        except AsanaApiError as exc:
+            if exc.status == 404:
+                return None
+            raise
 
     def get_task_stories(self, task_id: str) -> List[Dict]:
         """Return comments and attachment-added events for *task_id*."""
@@ -322,15 +418,12 @@ class AsanaApiClient:
             {"opt_fields": "gid,name,created_at"},
         )
 
-    def get_attachment_details(self, attachment_id: str) -> Optional[Dict]:
-        """Return full metadata for *attachment_id*, or ``None``."""
-        response = self._api_request(
+    def get_attachment_details(self, attachment_id: str) -> Dict:
+        """Return full metadata for *attachment_id*."""
+        return self._get_data(
             f"attachments/{attachment_id}",
-            params={"opt_fields": "name,download_url,url,size,created_at"},
+            {"opt_fields": "name,download_url,url,size,created_at"},
         )
-        if response and "data" in response:
-            return response["data"]
-        return None
 
     # ------------------------------------------------------------------
     # Attachment download
@@ -340,70 +433,65 @@ class AsanaApiClient:
         self,
         attachment: Dict,
         project_folder: Path,
-        state_cache: Dict[str, str],
-    ) -> Optional[str]:
+        allocate: Callable[[Path], Path] = ensure_unique_path,
+    ) -> Optional[Path]:
         """Download *attachment* to *project_folder*/attachments/ and return
-        its relative path.
+        the file path.  Data goes to ``<name>.part`` first.
 
         Args:
             attachment:   Minimal attachment dict (must contain ``"gid"``).
             project_folder: Root folder of the project being exported.
-            state_cache:  The ``downloaded_attachments`` dict from
-                          ``ExportState``; consulted for deduplication and
-                          updated on success.
+            allocate:     Turns the wanted path into a free one.  Deduplication
+                          across runs is the caller's job.
 
         Returns:
-            Relative path string ``"attachments/<filename>"`` on success,
-            ``None`` on failure.
+            Path of the complete file, or ``None`` if the attachment has no GID.
+
+        Raises:
+            AsanaApiError: If the attachment could not be downloaded.
         """
         attachment_id = attachment.get("gid")
         if not attachment_id:
             return None
 
-        # Deduplication: already downloaded in a previous run
-        if attachment_id in state_cache:
-            return state_cache[attachment_id]
-
         details = self.get_attachment_details(attachment_id)
-        if not details:
-            logger.warning("Could not fetch details for attachment %s", attachment_id)
-            return None
+        label = f"attachment {attachment_id}"
 
         url = details.get("download_url") or details.get("url")
         if not url:
-            logger.warning("No download URL for attachment %s", attachment_id)
-            return None
+            raise AsanaApiError(f"{label}: no download URL", label)
 
         attachments_folder = project_folder / "attachments"
         attachments_folder.mkdir(parents=True, exist_ok=True)
 
         filename = details.get("name") or f"attachment_{attachment_id}"
         filename = self._resolve_filename(filename, attachment_id, url)
-        filename = sanitize_filename(filename)
+        filename = sanitize_filename(filename) or f"attachment_{attachment_id}"
 
-        file_path = ensure_unique_path(attachments_folder / filename)
+        file_path = allocate(attachments_folder / filename)
 
+        logger.debug("Downloading attachment: %s", filename)
+        response = self._download_with_retry(url, label)
+        part = file_path.with_name(file_path.name + ".part")
         try:
-            logger.debug("Downloading attachment: %s", filename)
-            response = self._download_with_retry(url)
-            if response is None:
-                return None
-
-            with open(file_path, "wb") as f:
+            with open(part, "wb") as f:
                 for chunk in response.iter_content(chunk_size=ATTACHMENT_CHUNK_SIZE):
                     if chunk:
                         f.write(chunk)
+            expected, actual = details.get("size"), part.stat().st_size
+            if expected is not None and actual != expected:
+                raise AsanaApiError(
+                    f"{label}: got {actual} of {expected} bytes", label
+                )
+            os.replace(part, file_path)
+        except (OSError, requests.exceptions.RequestException) as exc:
+            raise AsanaApiError(f"{label}: {type(exc).__name__}", label) from exc
+        finally:
+            if part.exists():
+                safe_delete(part, dry_run=False, expendable=True)
 
-            relative_path = f"attachments/{file_path.name}"
-            state_cache[attachment_id] = relative_path
-            logger.info(
-                "Downloaded: %s (%d bytes)", filename, file_path.stat().st_size
-            )
-            return relative_path
-
-        except Exception as exc:
-            logger.error("Failed to download attachment %s: %s", filename, exc)
-            return None
+        logger.info("Downloaded: %s (%d bytes)", filename, actual)
+        return file_path
 
     def _resolve_filename(self, filename: str, attachment_id: str, url: str) -> str:
         """Determine a filename for an attachment, using URL or Content-Type as fallback."""
@@ -419,8 +507,6 @@ class AsanaApiClient:
         # HEAD request to infer content-type
         try:
             head = self._head_with_retry(url)
-            if not head:
-                return f"attachment_{attachment_id}.bin"
             content_type = head.headers.get("content-type", "")
             for ct, ext in CONTENT_TYPE_MAP.items():
                 if ct in content_type:
@@ -437,78 +523,24 @@ class AsanaApiClient:
             return self._session
         return self._download_session
 
-    def _download_with_retry(self, url: str) -> Optional[requests.Response]:
-        attempts = 0
-        while True:
-            time.sleep(RATE_LIMIT_DELAY)
-            try:
-                response = self._session_for(url).get(
-                    url,
-                    timeout=REQUEST_TIMEOUT_SECONDS,
-                    stream=True,
-                )
-            except requests.exceptions.RequestException as exc:
-                logger.error("Attachment download request failed: %s", exc)
-                return None
+    def _download_with_retry(
+        self, url: str, label: str = "attachment download"
+    ) -> requests.Response:
+        return self._send_with_retry(
+            self._session_for(url),
+            "GET",
+            url,
+            label=label,
+            stream=True,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
 
-            if response.status_code == 429:
-                attempts += 1
-                if attempts > RATE_LIMIT_MAX_RETRIES:
-                    logger.error("Attachment download rate-limited after retries.")
-                    return None
-                sleep_time = self._retry_after_seconds(response.headers.get("Retry-After"), attempts)
-                logger.warning(
-                    "Rate limited downloading attachment (attempt %d/%d). Sleeping %.2fs.",
-                    attempts,
-                    RATE_LIMIT_MAX_RETRIES,
-                    sleep_time,
-                )
-                time.sleep(sleep_time)
-                continue
-
-            try:
-                response.raise_for_status()
-                return response
-            except requests.exceptions.RequestException as exc:
-                logger.error("Attachment download failed: %s", exc)
-                return None
-
-    def _head_with_retry(self, url: str) -> Optional[requests.Response]:
-        attempts = 0
-        while True:
-            time.sleep(RATE_LIMIT_DELAY)
-            try:
-                response = self._session_for(url).head(
-                    url,
-                    timeout=HEAD_REQUEST_TIMEOUT,
-                    allow_redirects=True,
-                )
-            except requests.exceptions.RequestException as exc:
-                logger.debug("HEAD request failed: %s", exc)
-                return None
-
-            if response.status_code == 429:
-                attempts += 1
-                if attempts > RATE_LIMIT_MAX_RETRIES:
-                    logger.debug("HEAD request rate-limited after retries.")
-                    return None
-                sleep_time = self._retry_after_seconds(response.headers.get("Retry-After"), attempts)
-                time.sleep(sleep_time)
-                continue
-
-            try:
-                response.raise_for_status()
-                return response
-            except requests.exceptions.RequestException:
-                return None
-
-    def _retry_after_seconds(self, retry_after: Optional[str], attempts: int) -> float:
-        if retry_after:
-            try:
-                return float(retry_after)
-            except ValueError:
-                pass
-        return min(
-            RATE_LIMIT_BACKOFF_MAX,
-            RATE_LIMIT_BACKOFF_BASE * (2 ** (attempts - 1)),
+    def _head_with_retry(self, url: str) -> requests.Response:
+        return self._send_with_retry(
+            self._session_for(url),
+            "HEAD",
+            url,
+            label="attachment type check",
+            timeout=HEAD_REQUEST_TIMEOUT,
+            allow_redirects=True,
         )

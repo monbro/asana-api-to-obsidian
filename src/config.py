@@ -16,18 +16,20 @@ from typing import Optional
 
 ASANA_BASE_URL: str = "https://app.asana.com/api/1.0"
 
-RATE_LIMIT_DELAY: float = 0.2
-"""Seconds to sleep before each API call. Conservative value for Free Tier safety."""
+RATE_LIMIT_REQUESTS_PER_MINUTE: int = 120
+"""Requests per minute across all threads. Conservative default (plan 02, V1)."""
 
-RATE_LIMIT_MAX_RETRIES: int = 5
-"""Maximum number of retries after a 429 response."""
+MAX_CONCURRENT_REQUESTS: int = 4
+"""Maximum number of requests in flight at the same time."""
 
-RATE_LIMIT_BACKOFF_BASE: float = 1.5
-"""Base seconds for exponential backoff when throttled."""
+RETRY_MAX_ATTEMPTS: int = 6
+"""Attempts per request for transient errors (429, 5xx, timeouts)."""
 
-RATE_LIMIT_BACKOFF_MAX: float = 30.0
-"""Maximum sleep time between retry attempts after throttling."""
+RETRY_BACKOFF_BASE: float = 1.5
+"""Base seconds for exponential backoff."""
 
+RETRY_BACKOFF_MAX: float = 60.0
+"""Upper bound for a computed backoff (``Retry-After`` is always honoured)."""
 
 PAGE_SIZE_MAX: int = 100
 """Maximum records per page enforced by the Asana API."""
@@ -86,6 +88,9 @@ STATE_FILENAME: str = ".asana_export_state.json"
 
 SKIP_FILENAMES: frozenset = frozenset({"INDEX.md", "README.md"})
 """Markdown filenames that the vault scanner always skips."""
+
+SKIP_DIRS: frozenset = frozenset({"_Reports", "_Archive", "_Backups"})
+"""Vault folders of the tool itself; the scanner ignores them."""
 
 SUBTASK_FETCH_DEPTH: int = 2
 """Maximum depth to recursively fetch sub-subtasks. Prevents infinite loops
@@ -146,5 +151,17 @@ class ExporterSettings:
     completed_within_days: Optional[int] = None
     """If set, include completed tasks only when completed within this window."""
 
-    max_workers: int = 8
+    max_workers: int = 4
     """Maximum number of worker threads for bounded concurrency."""
+
+    requests_per_minute: int = RATE_LIMIT_REQUESTS_PER_MINUTE
+    """Global request rate limit."""
+
+    frontmatter: bool = True
+    """Write YAML frontmatter into task files."""
+
+    full_resync: bool = False
+    """Rewrite all tasks even if unchanged (paths stay the same)."""
+
+    rebuild_state: bool = False
+    """Discard the state file and rebuild it from the files in the vault."""

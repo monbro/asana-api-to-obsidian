@@ -13,7 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from src.config import SKIP_FILENAMES
+from src.config import SKIP_DIRS, SKIP_FILENAMES
+from src.export.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ class VaultScanner:
         """
         tasks: List[Dict] = []
         for project_dir in self.vault_path.iterdir():
-            if not project_dir.is_dir() or project_dir.name.startswith("."):
+            if not self._is_project_dir(project_dir):
                 continue
             project_name = project_dir.name
             for md_file in project_dir.glob("*.md"):
@@ -74,7 +75,7 @@ class VaultScanner:
         """
         by_project: Dict[str, List[Dict]] = defaultdict(list)
         for project_dir in self.vault_path.iterdir():
-            if not project_dir.is_dir() or project_dir.name.startswith("."):
+            if not self._is_project_dir(project_dir):
                 continue
             project_name = project_dir.name
             for md_file in project_dir.glob("*.md"):
@@ -84,6 +85,14 @@ class VaultScanner:
                 if task:
                     by_project[project_name].append(task)
         return dict(by_project)
+
+    @staticmethod
+    def _is_project_dir(path: Path) -> bool:
+        return (
+            path.is_dir()
+            and not path.name.startswith(".")
+            and path.name not in SKIP_DIRS
+        )
 
     # ------------------------------------------------------------------
     # Internal parsing helpers
@@ -139,6 +148,18 @@ class VaultScanner:
             custom_fields = re.findall(
                 r"- \*\*(.+?)\*\*: (.+?)(?:\n|$)", content
             )
+
+            # Frontmatter wins over the text patterns above
+            data, _ = parse_frontmatter(content)
+            if data:
+                due_date = str(data["due"]) if data.get("due") else None
+                assignee = data.get("assignee")
+                section = data.get("section")
+                custom_fields = [
+                    (name, str(value))
+                    for name, value in (data.get("custom_fields") or {}).items()
+                    if value is not None
+                ]
 
             context = self._detect_context(content, title)
             tags = self._generate_tags(

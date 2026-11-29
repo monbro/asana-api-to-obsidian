@@ -184,14 +184,52 @@ Das Skript speichert den Export-State in `.asana_export_state.json`:
 - Bereits heruntergeladene Anhänge werden nicht neu heruntergeladen
 
 ```bash
-# Kompletten Re-Export erzwingen
-rm AsanaExport/.asana_export_state.json
-python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport
+# Alle Tasks neu schreiben (Dateien bleiben an ihrem Ort)
+python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport --full-resync
+
+# State aus den Dateien im Vault neu aufbauen (bei beschädigter State-Datei)
+python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport --rebuild-state
 ```
+
+Die State-Datei bitte nicht löschen. Verschobene oder umbenannte Task-Dateien findet das Tool über die Asana-GID wieder.
+Pro Vault läuft immer nur ein Export (`.asana_export.lock`). Logs liegen unter `_Reports/logs/` (die letzten 20).
+
+Bei `--conflict-policy copy` bleibt das Original erhalten; der Asana-Stand landet in
+`<Name> (Asana-Konflikt <Datum Zeit>).md`.
+
+## Lokale Aufräum-Aktionen
+
+Aktionen, die Dateien verschieben, ändern oder löschen, sind standardmäßig Probeläufe. Für den Enhancer verschiebt erst
+`python3 enhance_vault.py --category client_file_reorganization --apply` wirklich. Jede echte Aktion wird vorher nach
+`_Backups/<Zeitstempel>/` gesichert und in `_Reports/vault-aktionen-<Zeitstempel>.md` protokolliert.
+
+## Frontmatter und Abfragen
+
+Jede Task-Datei beginnt mit YAML-Frontmatter: `asana_gid`, `asana_url`, `type`, `status` (`open`/`completed`), `project`,
+`section`, `assignee`, `due`, `start`, `created`, `modified`, `completed_at`, `asana_tags`, `custom_fields`, `tags`, `related`.
+Mit `--no-frontmatter` entfällt es in den Task-Dateien.
+
+Beispiele für das Obsidian-Plugin Dataview:
+
+```text
+TABLE due, assignee FROM "" WHERE type = "task" AND status = "open" AND due <= date(today) + dur(7 days) SORT due
+```
+
+```text
+TABLE project, section FROM "" WHERE type = "task" AND status = "open" AND assignee = null
+```
+
+### Eigene Notizen
+
+Am Ende jeder Task-Datei steht der Abschnitt „Eigene Notizen“. Was zwischen `<!-- user:start -->` und `<!-- user:end -->`
+steht, bleibt bei jedem Export erhalten. Der Enhancer schreibt nur zwischen die `enhancer`-Marker und in die Felder
+`tags` und `related`. Alle anderen Änderungen gelten als lokale Bearbeitung (`--conflict-policy`).
 
 ## API-Rate-Limiting
 
-- **Conservative Delays**: 0.2s zwischen API-Calls (`RATE_LIMIT_DELAY` in `src/config.py`)
+- **Globales Limit**: 120 Requests/Minute über alle Threads, höchstens 4 gleichzeitig (`--requests-per-minute`)
+- **Retries**: bis zu 6 Versuche bei 429, 5xx, Timeouts und Verbindungsfehlern (`Retry-After` wird beachtet)
+- **Exit-Codes**: 0 = ok, 1 = teilweise fehlgeschlagen, 2 = abgebrochen, 130 = unterbrochen; Details in `.asana_export_summary.json`
 - **Pagination**: Batch-Abruf mit max. 100 Items pro Request
 - **Timeout-Handling**: 30s Timeout pro Request
 
@@ -221,7 +259,7 @@ python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport
 - Token hat keine Projektlese-Berechtigung
 
 ### API Timeouts
-- `RATE_LIMIT_DELAY` in `src/config.py` erhöhen
+- `--requests-per-minute` verringern
 - Internetverbindung prüfen
 
 ## Sicherheitshinweise

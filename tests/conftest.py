@@ -7,6 +7,10 @@ from typing import Any, Dict, Generator
 
 import pytest
 
+from src.config import ExporterSettings
+from src.export.exporter import AsanaExporter
+from tests.fakes.fake_asana import FakeAsana, FakeClock
+
 
 # ---------------------------------------------------------------------------
 # Vault fixtures
@@ -132,3 +136,28 @@ def make_task(
         "resource_subtype": "default_task",
         "approval_status": None,
     }
+
+
+# ---------------------------------------------------------------------------
+# Fake Asana API
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_clock(monkeypatch) -> FakeClock:
+    """Make the rate limiter and retry back-off run on a simulated clock."""
+    clock = FakeClock()
+    monkeypatch.setattr("src.api.rate_limiter.time", clock)
+    return clock
+
+
+@pytest.fixture
+def fake(monkeypatch, fake_clock) -> FakeAsana:
+    return FakeAsana().install(monkeypatch)
+
+
+def make_exporter(tmp_path: Path, fake: FakeAsana, **settings: Any) -> AsanaExporter:
+    """Return an exporter that talks to *fake* and writes to ``tmp_path/vault``."""
+    settings.setdefault("vault_path", tmp_path / "vault")
+    settings["vault_path"].mkdir(parents=True, exist_ok=True)
+    return AsanaExporter(ExporterSettings(token="1/fake", **settings))

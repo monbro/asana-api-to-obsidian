@@ -63,7 +63,7 @@ def test_reorganize_client_files_moves_generic_files(tmp_vault: Path) -> None:
     (clients / "Notes.md").write_text("# Notes\n\nGeneral text only.\n", encoding="utf-8")
 
     enhancer = VaultEnhancer(tmp_vault)
-    enhancer.reorganize_client_files()
+    enhancer.reorganize_client_files(dry_run=False)
 
     sabine_dir = clients / "Sabine Hannakampf"
     assert sabine_dir.exists()

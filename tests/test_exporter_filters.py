@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 from src.config import ExporterSettings
-from src.export.exporter import AsanaExporter
+from src.export.exporter import AsanaExporter, ExportResult
 
 
 def _make_task(completed: bool, completed_at: Optional[str]) -> dict:
@@ -59,11 +59,10 @@ def test_finalize_export_logs_completion_duration(
     exporter = AsanaExporter(settings)
     exporter._run_started_at = datetime.now(timezone.utc) - timedelta(seconds=75)
 
-    monkeypatch.setattr(exporter, "_update_state_metadata", lambda: None)
-    monkeypatch.setattr(exporter, "_write_summary_json", lambda: None)
+    monkeypatch.setattr(exporter, "_write_summary_json", lambda result: None)
     monkeypatch.setattr(exporter, "_log_diff_report", lambda: None)
 
     with caplog.at_level("INFO"):
-        exporter._finalize_export(2)
+        exporter._finalize_export(2, ExportResult.OK)
 
     assert "Export complete! Exported 2 projects in" in caplog.text

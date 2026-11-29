@@ -83,7 +83,9 @@ Scanner-Test: `_Reports` wird übersprungen, ein Projektordner `_ Next` nicht.
 
 ### N2 – YAML-Frontmatter
 
-- [ ] offen · Abhängig von: Plan 02/R2 · gemeinsam mit Plan 02/R10 umsetzen
+- [x] erledigt · Abhängig von: Plan 02/R2 · gemeinsam mit Plan 02/R10 umsetzen
+
+Erledigt: 2026-11-29, `src/export/frontmatter.py`. `--no-frontmatter` gilt nur für Task-Dateien; Referenzen und `README.md` behalten Frontmatter (Referenzen brauchen es zur Erkennung). Hinweis für N7: `_find_related_items()` findet bei echten Exporten praktisch nichts. README-Abschnitt ergänzt.
 
 **Problem:** Status, Fälligkeit, Assignee, Sektion und Custom Fields stehen nur als Markdown-Tabellen und -Listen im Text.
 `VaultScanner._parse_task()` liest sie per Regex zurück. In Obsidian lassen sie sich nicht abfragen.
