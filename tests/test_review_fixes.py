@@ -1,4 +1,4 @@
-"""Gaps and data-loss risks found in the review after plan 03."""
+"""Regression tests for gaps and data-loss risks found in a code review."""
 
 from pathlib import Path
 

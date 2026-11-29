@@ -18,7 +18,7 @@ from typing import Optional, Tuple
 ASANA_BASE_URL: str = "https://app.asana.com/api/1.0"
 
 RATE_LIMIT_REQUESTS_PER_MINUTE: int = 120
-"""Requests per minute across all threads. Conservative default (plan 02, V1)."""
+"""Requests per minute across all threads. A conservative default."""
 
 MAX_CONCURRENT_REQUESTS: int = 4
 """Maximum number of requests in flight at the same time."""

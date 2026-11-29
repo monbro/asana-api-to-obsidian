@@ -233,7 +233,7 @@ src/
 tests/                  # inkl. fakes/fake_asana.py
 ```
 
-Pläne und Regeln für KI-Agenten: [docs/plans/](docs/plans/README.md).
+Regeln für KI-Agenten: [CLAUDE.md](CLAUDE.md). Offene Punkte: [docs/TODO.md](docs/TODO.md).
 
 ## Fehlerbehebung
 

@@ -1,7 +1,6 @@
 """Guard tests: this tool must never change anything in Asana.
 
-If one of these tests fails, do not weaken it. See
-docs/plans/01-asana-read-only-absicherung.md.
+If one of these tests fails, do not weaken it. See CLAUDE.md.
 """
 
 import logging

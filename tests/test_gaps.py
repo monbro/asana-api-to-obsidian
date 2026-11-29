@@ -1,4 +1,4 @@
-"""Data gaps found while reviewing plan 02."""
+"""Regression tests for data gaps."""
 
 from pathlib import Path
 
