@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from src.export.state import ExportState
+from src.utils.files import atomic_write_text
 from src.vault.safety import VaultActions
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,13 @@ class VaultWriter:
         if path.is_file() and path.read_bytes() == text.encode("utf-8"):
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        atomic_write_text(path, text)
+
+    def backup(self, path: Path) -> Optional[Path]:
+        """Copy a file to ``_Backups/`` before its content is replaced."""
+        if self.dry_run:
+            return None
+        return self._actions.backup(path)
 
     def move(self, source: Path, folder: Path) -> Optional[Path]:
         """Move a file with backup; returns the new path (``None`` on dry run)."""

@@ -46,20 +46,25 @@ ATTACHMENT_CHUNK_SIZE: int = 8192
 
 # opt_fields string reused across task-related API calls
 TASK_OPT_FIELDS: str = (
-    "gid,name,description,notes,completed,completed_at,completed_by.name,"
+    "gid,name,notes,completed,completed_at,completed_by.name,"
     "completed_by.email,due_on,due_at,start_on,start_at,assignee.name,"
     "assignee.email,assignee_status,created_by.name,created_by.email,"
-    "created_at,modified_at,followers.name,followers.email,custom_fields,"
+    "created_at,modified_at,followers.name,followers.email,"
+    "custom_fields.name,custom_fields.display_value,custom_fields.text_value,"
+    "custom_fields.number_value,custom_fields.enum_value.name,"
     "projects.name,tags.name,parent.name,num_subtasks,"
     "resource_type,resource_subtype,approval_status,"
-    "permalink_url,html_notes,memberships.section.name,memberships.section.gid"
+    "permalink_url,html_notes,memberships.project.gid,memberships.section.name,"
+    "memberships.section.gid"
 )
 
 SUBTASK_OPT_FIELDS: str = (
-    "gid,name,description,notes,completed,completed_at,completed_by.name,"
+    "gid,name,notes,completed,completed_at,completed_by.name,"
     "completed_by.email,due_on,due_at,start_on,start_at,assignee.name,"
     "assignee.email,assignee_status,created_by.name,created_by.email,"
-    "created_at,modified_at,followers.name,followers.email,custom_fields,"
+    "created_at,modified_at,followers.name,followers.email,"
+    "custom_fields.name,custom_fields.display_value,custom_fields.text_value,"
+    "custom_fields.number_value,custom_fields.enum_value.name,"
     "num_subtasks,resource_type,resource_subtype,approval_status,"
     "permalink_url,html_notes"
 )

@@ -55,6 +55,12 @@ Erstes Kennenlernen vorbereiten.
 |-------|-------|
 | Asana ID | `102` |
 
+### Comments
+
+**2026-01-01 - Coach**
+
+Vertrag ist unterschrieben zurück.
+
 ## Timeline / Comments
 
 ### 2026-01-01 - Coach
@@ -72,4 +78,5 @@ Termin ist bestätigt.
 - Subtasks sind als lesbares Markdown eingebettet, Ebene für Ebene mit einer Überschriftenstufe mehr.
 - Wie tief eingebettet wird, steuert `--subtask-depth` (Standard 2). Gibt es darunter weitere Unteraufgaben,
   folgt der Abschnitt „Weitere Unteraufgaben in Asana“ mit Links.
+- Kommentare einer Unteraufgabe stehen unter „Comments“ direkt bei ihr.
 - Mit `--include-history` folgt nach den Kommentaren ein eingeklappter Block „Verlauf“.

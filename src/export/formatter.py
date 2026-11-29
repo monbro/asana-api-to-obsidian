@@ -23,6 +23,18 @@ from src.utils.files import sanitize_filename
 logger = logging.getLogger(__name__)
 
 
+def scope_to_project(task: Dict[str, Any], project_gid: str) -> Dict[str, Any]:
+    """Put the membership of *project_gid* first: its section is the one shown.
+
+    A task has one section per project it belongs to.
+    """
+    memberships = task.get("memberships") or []
+    own = [m for m in memberships if (m.get("project") or {}).get("gid") == project_gid]
+    if not own:
+        return task
+    return {**task, "memberships": own + [m for m in memberships if m not in own]}
+
+
 class MarkdownFormatter:
     """Convert Asana task dicts into Obsidian-compatible markdown strings.
 
@@ -46,6 +58,7 @@ class MarkdownFormatter:
         frontmatter: bool = True,
         history: Optional[List[Dict]] = None,
         subtask_depth: int = SUBTASK_FETCH_DEPTH,
+        subtask_stories: Optional[Dict[str, List[Dict]]] = None,
     ) -> str:
         """Format a full task as Obsidian markdown.
 
@@ -99,6 +112,7 @@ class MarkdownFormatter:
             subtasks,
             nested_subtasks,
             subtask_attachments,
+            subtask_stories or {},
         )
         self._append_stories(lines, stories)
         self._append_history(lines, history or [])
@@ -170,6 +184,7 @@ class MarkdownFormatter:
         downloaded_attachments: Optional[List[Dict[str, str]]] = None,
         nested_subtask_attachments: Optional[Dict[str, List[Dict[str, str]]]] = None,
         subtask_map: Optional[Dict[str, List[Dict]]] = None,
+        subtask_stories: Optional[Dict[str, List[Dict]]] = None,
     ) -> List[str]:
         """Format one subtask as readable Markdown with full visibility.
 
@@ -231,13 +246,15 @@ class MarkdownFormatter:
             lines.append(info_line)
             lines.append("")
 
-        # Description/Notes
-        if description:
-            lines.append(f"> {description}")
-            lines.append("")
-        if notes and notes != description:
-            lines.append(f"> {notes}")
-            lines.append("")
+        # Description/Notes: every line stays inside the quote
+        for text in (description, notes if notes != description else ""):
+            if text:
+                lines += [f"> {line}".rstrip() for line in text.rstrip().split("\n")]
+                lines.append("")
+
+        fields = self._custom_field_lines(subtask.get("custom_fields"))
+        if fields:
+            lines += [*fields, ""]
 
         self._append_subtask_attachments(lines, header_prefix, downloaded_attachments)
         self._append_subtask_metadata(
@@ -259,7 +276,17 @@ class MarkdownFormatter:
             level,
             nested_subtask_attachments,
             subtask_map,
+            subtask_stories,
         )
+
+        comments = (subtask_stories or {}).get(task_gid) or []
+        if comments:
+            lines += [f"{header_prefix}# Comments", ""]
+            for story in sorted(comments, key=lambda s: s.get("created_at", "")):
+                author = (story.get("created_by") or {}).get("name", "Unknown")
+                when = (story.get("created_at") or "")[:10] or "Unknown"
+                if story.get("text"):
+                    lines += [f"**{when} - {author}**", "", story["text"], ""]
 
         return lines
 
@@ -354,6 +381,10 @@ class MarkdownFormatter:
                 section_map.setdefault(section_name, []).append((task_name, task_id))
             else:
                 unassigned.append((task_name, task_id))
+
+        known = {section.get("name") for section in sections}
+        for name in [n for n in section_map if n not in known]:
+            unassigned.extend(section_map.pop(name))
 
         for key in section_map:
             section_map[key].sort(key=lambda x: x[0])
@@ -457,6 +488,7 @@ class MarkdownFormatter:
             ("Referenzen", stats.get("reference_files", 0)),
             ("Attachments geladen", stats.get("attachments_downloaded", 0)),
             ("Attachments wiederverwendet", stats.get("attachments_skipped", 0)),
+            ("Attachments nur verlinkt (extern)", stats.get("attachments_linked", 0)),
             ("API-Requests", api.get("requests", 0)),
             ("API-Retries", api.get("retries", 0)),
             ("HTTP 429", api.get("rate_limited", 0)),
@@ -484,6 +516,10 @@ class MarkdownFormatter:
                 lines.append(
                     f"| {link(c['file'], Path(c['file']).stem)} | {link(c['copy'], Path(c['copy']).stem)} |"
                 )
+        if summary.get("overwritten"):
+            lines += ["", "## Überschriebene lokale Änderungen", ""]
+            for item in summary["overwritten"]:
+                lines.append(f"- `{item['file']}`, Sicherung: `{item['backup']}`")
         for key, title in (
             ("archived", "Archiviert"),
             ("would_archive", "Würde archiviert (--apply-archive)"),
@@ -580,18 +616,30 @@ class MarkdownFormatter:
         lines: List[str],
         custom_fields: List[Dict[str, Any]],
     ) -> None:
-        if custom_fields:
-            lines.append("## Custom Fields\n")
-            for field in custom_fields:
-                field_name = field.get("name", "Unknown")
-                field_value = (
-                    field.get("text_value")
-                    or field.get("number_value")
-                    or (field.get("enum_value") or {}).get("name", "")
-                )
-                if field_value:
-                    lines.append(f"- **{field_name}**: {field_value}")
-            lines.append("")
+        fields = self._custom_field_lines(custom_fields)
+        if fields:
+            lines += ["## Custom Fields\n", *fields, ""]
+
+    @staticmethod
+    def _custom_field_lines(custom_fields: Optional[List[Dict]]) -> List[str]:
+        lines = []
+        for field in custom_fields or []:
+            # display_value covers every field type
+            value = next(
+                (
+                    v for v in (
+                        field.get("display_value"),
+                        field.get("text_value"),
+                        field.get("number_value"),
+                        (field.get("enum_value") or {}).get("name"),
+                    )
+                    if v not in (None, "")
+                ),
+                None,
+            )
+            if value is not None:
+                lines.append(f"- **{field.get('name', 'Unknown')}**: {value}")
+        return lines
 
     def _append_attachments(
         self,
@@ -601,8 +649,17 @@ class MarkdownFormatter:
         if downloaded_attachments:
             lines.append("## Attachments\n")
             for att in downloaded_attachments:
-                lines.append(f"![[{att['path']}]]")
+                lines.append(self._attachment_line(att))
             lines.append("")
+
+    def _attachment_line(self, attachment: Dict[str, str]) -> str:
+        if "path" in attachment:
+            return f"![[{attachment['path']}]]"
+        name = self.link_text(attachment.get("name"))
+        host = attachment.get("host", "extern")
+        if not attachment.get("url"):
+            return f"- {name} (bei {host}, kein Link verfügbar)"
+        return f"- [{name}](<{attachment['url']}>) ({host})"
 
     def _append_subtasks(
         self,
@@ -611,6 +668,7 @@ class MarkdownFormatter:
         subtasks: List[Dict],
         nested_subtasks: Dict[str, List[Dict]],
         subtask_attachments: Dict[str, List[Dict[str, str]]],
+        subtask_stories: Dict[str, List[Dict]],
     ) -> None:
         if num_subtasks > 0 or subtasks:
             lines.append("## 📋 Subtasks\n")
@@ -625,6 +683,7 @@ class MarkdownFormatter:
                         downloaded_attachments=subtask_attachments.get(sub_id, []),
                         nested_subtask_attachments=subtask_attachments,
                         subtask_map=nested_subtasks,
+                        subtask_stories=subtask_stories,
                     ))
                     lines.append("")
             else:
@@ -672,7 +731,7 @@ class MarkdownFormatter:
             lines.append(f"{header_prefix}# Attachments")
             lines.append("")
             for att in downloaded_attachments:
-                lines.append(f"![[{att['path']}]]")
+                lines.append(self._attachment_line(att))
             lines.append("")
 
     def _append_subtask_metadata(
@@ -719,6 +778,7 @@ class MarkdownFormatter:
         level: int,
         nested_subtask_attachments: Dict[str, List[Dict[str, str]]],
         subtask_map: Optional[Dict[str, List[Dict]]] = None,
+        subtask_stories: Optional[Dict[str, List[Dict]]] = None,
     ) -> None:
         if nested_subtasks:
             lines.append(f"{header_prefix}# Sub-subtasks")
@@ -732,6 +792,7 @@ class MarkdownFormatter:
                     downloaded_attachments=nested_subtask_attachments.get(sub_id, []),
                     nested_subtask_attachments=nested_subtask_attachments,
                     subtask_map=subtask_map,
+                    subtask_stories=subtask_stories,
                 ))
                 lines.append("")
 

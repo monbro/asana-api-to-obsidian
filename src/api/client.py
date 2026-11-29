@@ -17,8 +17,9 @@ import logging
 import os
 import random
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
 import requests
@@ -54,6 +55,15 @@ _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 class AsanaWriteBlockedError(RuntimeError):
     """Raised when code tries to send anything other than a read request."""
+
+
+@dataclass(frozen=True)
+class ExternalLink:
+    """An attachment hosted elsewhere (Drive, Dropbox, ...): only linked."""
+
+    name: str
+    url: str
+    host: str
 
 
 def story_kind(story: Dict) -> Optional[str]:
@@ -357,7 +367,9 @@ class AsanaApiClient:
 
     def get_user_info(self) -> Dict:
         """Return the authenticated user object."""
-        return self._get_data("users/me")
+        return self._get_data(
+            "users/me", {"opt_fields": "name,workspaces,workspaces.name"}
+        )
 
     def get_workspaces(self) -> List[Dict]:
         """Return the workspaces of the authenticated user."""
@@ -467,7 +479,7 @@ class AsanaApiClient:
         """Return full metadata for *attachment_id*."""
         return self._get_data(
             f"attachments/{attachment_id}",
-            {"opt_fields": "name,download_url,url,size,created_at"},
+            {"opt_fields": "name,host,download_url,view_url,permanent_url,size,created_at"},
         )
 
     # ------------------------------------------------------------------
@@ -479,7 +491,7 @@ class AsanaApiClient:
         attachment: Dict,
         project_folder: Path,
         allocate: Callable[[Path], Path] = ensure_unique_path,
-    ) -> Optional[Path]:
+    ) -> Union[Path, ExternalLink, None]:
         """Download *attachment* to *project_folder*/attachments/ and return
         the file path.  Data goes to ``<name>.part`` first.
 
@@ -490,7 +502,8 @@ class AsanaApiClient:
                           across runs is the caller's job.
 
         Returns:
-            Path of the complete file, or ``None`` if the attachment has no GID.
+            Path of the complete file, an ``ExternalLink`` for files hosted
+            outside Asana, or ``None`` if the attachment has no GID.
 
         Raises:
             AsanaApiError: If the attachment could not be downloaded.
@@ -502,7 +515,15 @@ class AsanaApiClient:
         details = self.get_attachment_details(attachment_id)
         label = f"attachment {attachment_id}"
 
-        url = details.get("download_url") or details.get("url")
+        host = details.get("host")
+        if host and host != "asana":
+            return ExternalLink(
+                name=details.get("name") or f"attachment_{attachment_id}",
+                url=details.get("view_url") or details.get("permanent_url") or "",
+                host=host,
+            )
+
+        url = details.get("download_url")
         if not url:
             raise AsanaApiError(f"{label}: no download URL", label)
 

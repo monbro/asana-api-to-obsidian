@@ -48,11 +48,13 @@ _COUNTERS = (
     "reference_files",
     "attachments_downloaded",
     "attachments_skipped",
+    "attachments_linked",
 )
 
 _LISTS = (
     "failures",
     "conflicts",
+    "overwritten",
     "archived",
     "would_archive",
     "moved",

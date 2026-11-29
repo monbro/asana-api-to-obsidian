@@ -107,10 +107,16 @@ TABLE project, section FROM "" WHERE type = "task" AND status = "open" AND assig
 Am Ende jeder Task-Datei steht „Eigene Notizen“. Was zwischen `<!-- user:start -->` und `<!-- user:end -->` steht, bleibt
 bei jedem Export erhalten. Der Enhancer schreibt nur zwischen die `enhancer`-Marker und in `tags` und `related`.
 
-Alle anderen Änderungen gelten als lokale Bearbeitung: `overwrite` ersetzt sie, `skip` lässt die Datei in Ruhe, `copy`
+Alle anderen Änderungen gelten als lokale Bearbeitung: `overwrite` ersetzt sie (die vorherige Fassung wird nach
+`_Backups/` kopiert und im Bericht genannt), `skip` lässt die Datei in Ruhe, `copy`
 behält das Original und schreibt den Asana-Stand nach `<Name> (Asana-Konflikt <Datum Zeit>).md`.
 
 Verschobene oder umbenannte Task-Dateien findet das Tool über die Asana-GID wieder.
+
+Die `README.md` eines Projektordners erzeugt das Tool bei jedem Lauf neu. Eigene Notizen dort gehen verloren.
+
+Anhänge, die in Asana hochgeladen wurden, werden heruntergeladen. Anhänge aus Google Drive, Dropbox und anderen
+Diensten erscheinen nur als Link.
 
 Aufbau einer Datei: [SUBTASK_FORMAT_EXAMPLE.md](SUBTASK_FORMAT_EXAMPLE.md).
 
@@ -144,7 +150,7 @@ Archiv-Aktionen. Fehlgeschlagene Tasks werden beim nächsten Lauf erneut versuch
 
 API-Verhalten: höchstens 120 Requests/Minute und 4 gleichzeitig, bis zu 6 Versuche bei 429, 5xx, Timeouts und
 Verbindungsfehlern. Pro neuem oder geändertem Task fallen mehrere Requests an (Details, Unteraufgaben, Kommentare,
-Anhänge); ein erster Export großer Workspaces dauert entsprechend lange.
+Anhänge, Kommentare und Anhänge zusätzlich je Unteraufgabe); ein erster Export großer Workspaces dauert entsprechend lange.
 
 ## Vault anreichern
 

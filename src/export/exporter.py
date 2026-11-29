@@ -19,12 +19,13 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from src.api.client import (
     AsanaApiClient,
     AsanaApiError,
     AsanaAuthError,
+    ExternalLink,
     story_kind,
 )
 from src.config import (
@@ -40,7 +41,7 @@ from src.export.archiver import (
     Archiver,
     move_project_folder,
 )
-from src.export.formatter import MarkdownFormatter
+from src.export.formatter import MarkdownFormatter, scope_to_project
 from src.export.frontmatter import parse_frontmatter
 from src.export.gid_index import GidIndex
 from src.export.run import ExportResult, Project, RunLog
@@ -456,6 +457,11 @@ class AsanaExporter:
             subtasks = self._fetch_subtasks_recursive(task_id, depth=1)
             stage = "stories"
             stories, history = self._collect_stories(task_id)
+            subtask_stories = {
+                sub["gid"]: self._collect_stories(sub["gid"])[0]
+                for subs in subtasks.values()
+                for sub in subs
+            }
 
             stage = "attachment"
             errors: List[AsanaApiError] = []
@@ -472,7 +478,7 @@ class AsanaExporter:
 
             stage = "write"
             markdown = self.formatter.format_task_markdown(
-                full_task,
+                scope_to_project(full_task, project.gid),
                 project.name,
                 downloaded_attachments=downloaded,
                 subtasks=subtasks.get(task_id, []),
@@ -482,10 +488,13 @@ class AsanaExporter:
                 frontmatter=self.settings.frontmatter,
                 history=history,
                 subtask_depth=self.settings.subtask_depth,
+                subtask_stories=subtask_stories,
             )
             if file_path is None:
                 file_path = self._default_path(task, folder)
             markdown = self._keep_local_parts(markdown, existing)
+            if existing and file_path == existing:
+                self._backup_local_edits(existing, record, markdown)
             self.writer.write(file_path, markdown)
 
             # Without a remote timestamp the next run exports the task again
@@ -518,6 +527,26 @@ class AsanaExporter:
             self.run_log.count("tasks_failed")
             self._task_failure(task, project, stage, exc)
             return False
+
+    def _backup_local_edits(
+        self, path: Path, record: Optional[Dict], markdown: str
+    ) -> None:
+        """Save a copy before local edits are replaced.
+
+        Without a stored hash (rebuilt state) any difference may be an edit.
+        """
+        if (record or {}).get("content_hash"):
+            if not self._is_local_modified(path, record):
+                return
+        elif path.read_bytes() == markdown.encode("utf-8"):
+            return
+        backup = self.writer.backup(path)
+        if backup:
+            logger.warning("Local edits in %s replaced, copy in %s.", path, backup)
+            self.run_log.add(
+                "overwritten",
+                {"file": self._to_relative(path), "backup": self._to_relative(backup)},
+            )
 
     def _task_failure(
         self, task: Dict, project: Project, stage: str, error: Exception
@@ -686,14 +715,20 @@ class AsanaExporter:
                 logger.error("Attachment download failed: %s", exc)
                 errors.append(exc)
                 continue
-            if path:
-                downloaded.append(
-                    {"name": attachment.get("name", "attachment"), "path": path}
-                )
+            name = attachment.get("name", "attachment")
+            if isinstance(path, ExternalLink):
+                downloaded.append({"name": path.name, "url": path.url, "host": path.host})
+            elif path:
+                downloaded.append({"name": name, "path": path})
         return downloaded
 
-    def _resolve_attachment(self, attachment: Dict, folder: Path) -> Optional[str]:
-        """Return the vault-relative path of an attachment, downloading it if needed."""
+    def _resolve_attachment(
+        self, attachment: Dict, folder: Path
+    ) -> Union[str, ExternalLink, None]:
+        """Return the vault-relative path of an attachment, downloading it if needed.
+
+        Files hosted outside Asana come back as ``ExternalLink``.
+        """
         attachment_id = attachment.get("gid")
         if not attachment_id:
             return None
@@ -710,6 +745,9 @@ class AsanaExporter:
             )
             if not file_path:
                 return None
+            if isinstance(file_path, ExternalLink):
+                self.run_log.count("attachments_linked")
+                return file_path
             relative = self._to_relative(file_path)
             self.state.mark_attachment_downloaded(attachment_id, relative)
         self.run_log.count("attachments_downloaded")
@@ -797,9 +835,11 @@ class AsanaExporter:
                 if path:
                     paths[task["gid"]] = path
                     # Also list subtasks that have their own file
-                    listed.append({**task, "parent": None})
+                    listed.append(
+                        {**scope_to_project(task, project.gid), "parent": None}
+                    )
                 elif not task.get("parent"):
-                    listed.append(task)
+                    listed.append(scope_to_project(task, project.gid))
 
             if project.gid != MY_TASKS_GID:
                 self.writer.write(
@@ -845,7 +885,7 @@ class AsanaExporter:
             return None
         task_id = task.get("gid", "")
         content = self.formatter.format_reference_file(
-            task, project.name, primary.name, project.gid, main_path
+            scope_to_project(task, project.gid), project.name, primary.name, project.gid, main_path
         )
         stored = self.state.get_reference_path(task_id, project.gid)
         path = self.vault_path / stored if stored else None
@@ -899,6 +939,7 @@ class AsanaExporter:
             "result": result.value,
             "failures": failures,
             "conflicts": events["conflicts"],
+            "overwritten": events["overwritten"],
             "archived": events["archived"],
             "would_archive": events["would_archive"],
             "moved": events["moved"],

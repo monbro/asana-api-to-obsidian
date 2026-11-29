@@ -9,6 +9,12 @@ einer Aufgabe beginnst. Die Regeln hier gelten für alle Pläne und haben Vorran
 | [02-zuverlaessigkeit.md](02-zuverlaessigkeit.md) | Duplikate, Datenlücken, Robustheit | R1–R17 |
 | [03-nutzen.md](03-nutzen.md) | Frontmatter, Archiv, Links, CLI, Enhancer | N1–N10 |
 
+## Offene TODOs
+
+- [ ] **Testlauf gegen die echte API** steht noch aus: [TESTLAUF.md](TESTLAUF.md). Weiterarbeit ist möglich, solange sie
+  nur gegen die Fake-API getestet wird. Das Verhalten der echten API gilt bis dahin als ungeprüft.
+- [ ] **R11b** (Plan 02) bleibt blockiert, bis der Testlauf die Frage V2 beantwortet hat.
+
 ## Projektziel
 
 Das Tool exportiert einen Asana-Workspace in einen Obsidian-Vault. **Es liest nur aus Asana. Es verändert in Asana nie etwas.**

@@ -90,8 +90,11 @@ def test_shared_attachment_embeds_point_to_existing_file(
 
     vault = export(tmp_path, fake).vault_path
 
+    # Which task downloads first, and so owns the folder, depends on the threads
+    (stored,) = vault.glob("*/attachments/notes.pdf")
+    embed = f"![[{stored.relative_to(vault).as_posix()}]]"
     for path in ("Clients/Alpha.md", "Ideas/Beta.md"):
-        assert "![[Clients/attachments/notes.pdf]]" in (vault / path).read_text()
+        assert embed in (vault / path).read_text()
     assert len([u for _, u in fake.requests if "/a1/" in u]) == 1
 
 

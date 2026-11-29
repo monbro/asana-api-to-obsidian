@@ -247,6 +247,9 @@ class ExportState:
             attachments = self._data["downloaded_attachments"]
             for key, path in attachments.items():
                 attachments[key] = moved(path)
+            references = self._data["reference_files"]
+            for key, path in references.items():
+                references[key] = moved(path)
             for record in self._data["exported_tasks"].values():
                 if "file" in record:
                     record["file"] = moved(record["file"])

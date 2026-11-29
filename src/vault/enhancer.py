@@ -20,7 +20,7 @@ from src.config import SKIP_FILENAMES, VaultConfig
 from src.export.formatter import MarkdownFormatter
 from src.export.frontmatter import parse_frontmatter, render_frontmatter
 from src.export.zones import extract_zones, set_zone
-from src.utils.files import sanitize_filename
+from src.utils.files import atomic_write_text, sanitize_filename
 from src.vault.safety import VaultActions
 from src.vault.scanner import VaultScanner
 
@@ -176,7 +176,7 @@ class VaultEnhancer:
             self._pending[path] = content
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            atomic_write_text(path, content)
         return True
 
     def _write_hub(self, path: Path, body: str) -> None:

@@ -169,6 +169,17 @@ def safe_delete(
         return False
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write *text* so that *path* holds either the old or the new content."""
+    part = path.with_name(path.name + ".part")
+    try:
+        part.write_text(text, encoding="utf-8")
+        os.replace(part, path)
+    finally:
+        if part.exists():
+            safe_delete(part, dry_run=False, expendable=True)
+
+
 class PathAllocator:
     """Hand out file paths that are unique even across threads.
 

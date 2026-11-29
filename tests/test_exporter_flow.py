@@ -36,7 +36,7 @@ def task_files(vault: Path) -> list:
         p.relative_to(vault).as_posix()
         for p in vault.rglob("*.md")
         if p.name not in ("INDEX.md", "README.md")
-        and not p.relative_to(vault).parts[0] == "_Reports"
+        and p.relative_to(vault).parts[0] not in ("_Reports", "_Backups")
     )
 
 
@@ -359,6 +359,8 @@ def test_full_resync_rewrites_in_place(tmp_path: Path, fake: FakeAsana) -> None:
     assert "tasks/t2" in fake.endpoints()
     assert "# Beta" in (vault / "Clients" / "Beta.md").read_text()
     assert len(task_files(vault)) == 5
+    (backup,) = vault.glob("_Backups/*/Clients/Beta.md")
+    assert backup.read_text() == "local edit"
 
 
 # -- R7: completed tasks ---------------------------------------------------------

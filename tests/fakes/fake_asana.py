@@ -120,6 +120,15 @@ class FakeAsana:
         self.attachments[gid] = {"gid": gid, "name": name, "content": content}
         self.tasks[task_gid]["attachments"].append({"gid": gid, "name": name})
 
+    def add_external_attachment(
+        self, task_gid: str, gid: str, name: str, host: str, view_url: str
+    ) -> None:
+        """A link to Drive, Dropbox, ...: there is nothing to download."""
+        self.attachments[gid] = {
+            "gid": gid, "name": name, "host": host, "view_url": view_url, "content": b""
+        }
+        self.tasks[task_gid]["attachments"].append({"gid": gid, "name": name})
+
     # -- failure injection ----------------------------------------------
 
     def _add_rule(self, pattern: str, times: int, after: int = 0, **action: Any) -> None:
@@ -280,6 +289,9 @@ class FakeAsana:
             return 200, self._page(task["attachments"], query)
         if parts[0] == "attachments" and len(parts) == 2 and parts[1] in self.attachments:
             att = self.attachments[parts[1]]
+            if "host" in att:
+                data = {k: att[k] for k in ("gid", "name", "host", "view_url")}
+                return 200, {"data": {**data, "download_url": None}}
             return 200, {
                 "data": {
                     "gid": att["gid"],

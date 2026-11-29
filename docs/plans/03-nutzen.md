@@ -301,6 +301,8 @@ Archiv-Logik, Report, Konfigurationsdatei, regelmäßige Läufe, aktualisierte P
 
 ## Abnahme des ersten echten Exports
 
+**Status: offen (TODO).** Anleitung zum Durchführen: [TESTLAUF.md](TESTLAUF.md).
+
 Nur nach ausdrücklicher Freigabe durch den User, gegen den echten Workspace, in einen neuen, leeren Vault-Ordner:
 
 1. Export mit Request-Protokoll (Debug-Log): nur `GET`/`HEAD` an Asana.

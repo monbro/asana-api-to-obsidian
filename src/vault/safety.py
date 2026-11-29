@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from src.utils.files import ensure_unique_path, safe_delete
+from src.utils.files import atomic_write_text, ensure_unique_path, safe_delete
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +78,7 @@ class VaultActions:
             self.log("überschrieben", path)
         else:
             self.log("angelegt", path)
-        path.write_text(content, encoding="utf-8")
+        atomic_write_text(path, content)
 
     def log(self, action: str, source: Path, target: Optional[Path] = None) -> None:
         if self._report is None:
