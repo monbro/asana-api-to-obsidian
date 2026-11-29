@@ -305,6 +305,8 @@ class VaultEnhancer:
             data["related"] = [
                 f"[[{self._relative(item['path'])[:-3]}]]" for item in related
             ]
+            if not related:
+                del data["related"]
             new_content = render_frontmatter(data) + body
         return self._write(task["path"], new_content)
 

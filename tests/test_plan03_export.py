@@ -353,7 +353,7 @@ def test_subtask_depth(
     vault = export(tmp_path, fake, subtask_depth=depth).vault_path
 
     text = (vault / "Clients" / "Root.md").read_text()
-    body = text.split("## 📋 Subtasks")[1]
+    body = text.split("## Unteraufgaben")[1]
     assert [f"Level {n}" in body.split("## Weitere")[0] for n in (1, 2, 3)] == [
         n <= shown for n in (1, 2, 3)
     ]
@@ -372,7 +372,7 @@ def test_history_is_optional(tmp_path: Path, fake: FakeAsana) -> None:
 
     export(tmp_path, fake, include_history=True, full_resync=True)
 
-    assert "<summary>Verlauf</summary>" in path.read_text()
+    assert "> [!note]- Verlauf" in path.read_text()
     assert "moved to Done" in path.read_text()
 
 

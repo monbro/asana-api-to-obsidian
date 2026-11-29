@@ -1,6 +1,6 @@
 # Aufbau einer Task-Datei
 
-Beispiel mit erfundenen Daten. Das Frontmatter ist gekürzt, ebenso der Block „Raw Asana Data“.
+Beispiel mit erfundenen Daten.
 
 ````markdown
 ---
@@ -12,60 +12,45 @@ project: Clients
 section: Aktiv
 assignee: Coach
 due: 2026-12-15
+created: '2026-01-01T10:00:00Z'
+modified: '2026-01-02T10:00:00Z'
 tags:
 - asana
-related: []
 ---
 # Onboarding Jane Doe
 
-⏳ **Pending** • 📅 2026-12-15 • 👤 Coach • 📍 Aktiv
+⏳ Offen • 📅 15.12.2026 • 👤 Coach • 📍 Aktiv • [In Asana öffnen](https://app.asana.com/0/0/1200000000000100)
 
----
-
-## Notes
+## Beschreibung
 
 Erstes Kennenlernen vorbereiten.
 
-## Metadata
+- Unterlagen
+- **Raum**
 
-### Dates / People / Organization / Technical Information
-…
+## Unteraufgaben
 
-<details>
-<summary>Raw Asana Data (JSON)</summary>
-…
-</details>
+- [x] Vertrag senden · [↗](https://app.asana.com/0/0/101)
+    Erledigt am 01.01.2026
+    An Jane per Mail.
 
-## 📋 Subtasks
+    > [!quote] Coach · 01.01.2026
+    > Unterschrieben zurück.
+    - [ ] Vorlage ausfüllen · [↗](https://app.asana.com/0/0/102)
 
-### ✅ Vertrag senden
+## Kommentare
 
-📌 **Sub-subtasks**: 1
+> [!quote] Coach · 01.01.2026
+> Termin ist bestätigt.
 
-| Field | Value |
-|-------|-------|
-| Asana ID | `101` |
-| Link | [Open in Asana](https://app.asana.com/0/0/101) |
-
-#### Sub-subtasks
-
-#### ⏳ Vorlage ausfüllen
-
-| Field | Value |
-|-------|-------|
-| Asana ID | `102` |
-
-### Comments
-
-**2026-01-01 - Coach**
-
-Vertrag ist unterschrieben zurück.
-
-## Timeline / Comments
-
-### 2026-01-01 - Coach
-
-Termin ist bestätigt.
+> [!info]- Details
+> - **Projekt**: Clients
+> - **Abschnitt**: Aktiv
+> - **Zuständig**: Coach
+> - **Erstellt**: 01.01.2026 von Coach
+> - **Geändert**: 02.01.2026
+> - **Asana ID**: `1200000000000100`
+> - **Rohdaten**: `_Data/1200000000000100.json`
 
 <!-- enhancer:start -->
 <!-- enhancer:end -->
@@ -75,8 +60,12 @@ Termin ist bestätigt.
 <!-- user:end -->
 ````
 
-- Subtasks sind als lesbares Markdown eingebettet, Ebene für Ebene mit einer Überschriftenstufe mehr.
+- Properties ohne Wert fehlen im Frontmatter. Weitere Abschnitte erscheinen nur bei Inhalt: „Felder“ (eigene Felder)
+  und „Anhänge“.
+- Beschreibung und Kommentare werden aus Asanas formatiertem Text in Markdown umgewandelt.
+- Unteraufgaben sind eine Checkliste, ihre Inhalte und weiteren Ebenen stehen eingerückt darunter. Ein Häkchen in
+  Obsidian ändert nichts in Asana und gilt als lokale Bearbeitung.
 - Wie tief eingebettet wird, steuert `--subtask-depth` (Standard 2). Gibt es darunter weitere Unteraufgaben,
   folgt der Abschnitt „Weitere Unteraufgaben in Asana“ mit Links.
-- Kommentare einer Unteraufgabe stehen unter „Comments“ direkt bei ihr.
 - Mit `--include-history` folgt nach den Kommentaren ein eingeklappter Block „Verlauf“.
+- Die vollständigen Asana-Daten (auch das, was hier nicht angezeigt wird) stehen in `_Data/<GID>.json`.

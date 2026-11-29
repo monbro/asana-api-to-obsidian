@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 _SKIP_DIRS = frozenset({".obsidian", "_Backups", "_Reports"})
 _CONFLICT_MARKERS = ("_CONFLICT_", "(Asana-Konflikt")
 
-_ID_LINE = re.compile(r"^- \*\*Asana ID\*\*: `([^`\n]+)`", re.MULTILINE)
+# Inside the "Details" callout the line is quoted
+_ID_LINE = re.compile(r"^(?:> )?- \*\*Asana ID\*\*: `([^`\n]+)`", re.MULTILINE)
 
 
 @dataclass(frozen=True)

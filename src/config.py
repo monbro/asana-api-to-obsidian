@@ -97,11 +97,14 @@ SKIP_FILENAMES: frozenset = frozenset({"INDEX.md", "README.md"})
 
 ARCHIVE_DIR: str = "_Archive"
 MY_TASKS_FOLDER: str = "_My Tasks"
+DATA_DIR: str = "_Data"
+"""Complete Asana data of every exported task, one JSON file per GID."""
+
 MY_TASKS_GID: str = "my_tasks"
 """Pseudo project GID for the user's own tasks without any project."""
 
 SKIP_DIRS: frozenset = frozenset(
-    {"_Reports", "_Archive", "_Backups", "_CLIENTS_HUB", "_CLIENT_TEMPLATES"}
+    {"_Reports", "_Archive", "_Backups", "_Data", "_CLIENTS_HUB", "_CLIENT_TEMPLATES"}
 )
 """Vault folders of the tool itself; the scanner ignores them."""
 

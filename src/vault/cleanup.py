@@ -33,6 +33,7 @@ from typing import Dict, List, Optional, Tuple
 
 from src.api.client import AsanaApiClient
 from src.config import VaultConfig
+from src.export.frontmatter import parse_frontmatter
 from src.export.state import ExportState
 from src.utils.files import ensure_unique_path, sanitize_filename
 from src.vault.safety import VaultActions
@@ -762,8 +763,11 @@ def _extract_title(content: str) -> Optional[str]:
 
 
 def _extract_section(content: str) -> Optional[str]:
-    """Return the **Section** metadata field from *content*, or ``None``."""
-    m = re.search(r"\*\*Section\*\*:\s*(.+)", content)
+    """Return the section from the frontmatter or the metadata, or ``None``."""
+    data, _ = parse_frontmatter(content)
+    if data.get("section"):
+        return str(data["section"])
+    m = re.search(r"\*\*(?:Section|Abschnitt)\*\*:\s*(.+)", content)
     return m.group(1).strip() if m else None
 
 

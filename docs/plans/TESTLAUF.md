@@ -1,6 +1,6 @@
 # TODO: Erster Testlauf gegen die echte Asana-API
 
-**Status: offen** (zurückgestellt am 2026-11-29, wird später durchgeführt)
+**Status: teilweise durchgeführt** (2026-11-29), siehe „Ergebnis“ unten
 
 Bisher lief das Tool ausschließlich gegen die Fake-API. Grüne Tests belegen deshalb nicht, dass sich die echte API so
 verhält wie angenommen. Bis dieser Lauf durch ist, gilt der Export als **ungeprüft**: nicht als einzige Sicherung
@@ -62,4 +62,17 @@ enthalten. Vorher schwärzen.
 
 ## Ergebnis
 
-Noch keines.
+2026-11-29, durch den User, ein Projekt mit 70 Tasks, Stand vor der Umstellung auf das kompakte Dateiformat:
+
+| Prüfung | Ergebnis |
+|---|---|
+| Nur lesende Requests (Debug-Log) | bestanden |
+| Zweiter Lauf | bestanden: 70 unverändert, 0 neu, keine Detail-Abrufe (V4) |
+| Geänderter Task wird erkannt | bestanden (Art der Änderung nicht notiert) |
+| Keine toten Links | bestanden |
+| Stichprobe gegen Asana | offen |
+| V2 (Kommentar, Unteraufgabe) | offen |
+| Lauf ohne `--project` (inkl. „My Tasks“) | offen |
+
+Der Link-Check meldet auch bei einem nicht vorhandenen Ordner „OK“: vorher prüfen, dass der Pfad stimmt.
+Mit `--project` werden „My Tasks“ nicht exportiert.

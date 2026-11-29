@@ -373,7 +373,7 @@ def test_completed_after_export_is_updated(tmp_path: Path, fake: FakeAsana) -> N
 
     export(tmp_path, fake)
 
-    assert "✅ **Done**" in (vault / "Clients" / "Alpha.md").read_text()
+    assert "✅ Erledigt" in (vault / "Clients" / "Alpha.md").read_text()
 
 
 # -- R10 / N2: zones and frontmatter -------------------------------------------

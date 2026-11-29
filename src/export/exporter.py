@@ -30,6 +30,7 @@ from src.api.client import (
 )
 from src.config import (
     ARCHIVE_DIR,
+    DATA_DIR,
     MY_TASKS_FOLDER,
     MY_TASKS_GID,
     SKIP_DIRS,
@@ -44,6 +45,7 @@ from src.export.archiver import (
 from src.export.formatter import MarkdownFormatter, scope_to_project
 from src.export.frontmatter import parse_frontmatter
 from src.export.gid_index import GidIndex
+from src.export.overview import OVERVIEW_FILENAME, overview_base
 from src.export.run import ExportResult, Project, RunLog
 from src.export.state import ExportState
 from src.export.writer import VaultWriter
@@ -179,6 +181,7 @@ class AsanaExporter:
         logger.info("Authenticated as: %s", user.get("name", "Unknown"))
         self._select_workspace(user.get("workspaces") or [])
         self._create_gitignore()
+        self._create_overview()
         self.gid_index = GidIndex(self.vault_path)
         if self.settings.rebuild_state:
             self._rebuild_state()
@@ -477,6 +480,18 @@ class AsanaExporter:
                     subtask_attachments[sub.get("gid", "")] = files
 
             stage = "write"
+            data_path = f"{DATA_DIR}/{task_id}.json"
+            raw = {
+                "task": full_task,
+                "subtasks": subtasks,
+                "stories": stories,
+                "history": history,
+                "subtask_stories": subtask_stories,
+            }
+            self.writer.write(
+                self.vault_path / data_path,
+                json.dumps(raw, indent=2, ensure_ascii=False, sort_keys=True),
+            )
             markdown = self.formatter.format_task_markdown(
                 scope_to_project(full_task, project.gid),
                 project.name,
@@ -489,6 +504,7 @@ class AsanaExporter:
                 history=history,
                 subtask_depth=self.settings.subtask_depth,
                 subtask_stories=subtask_stories,
+                data_path=data_path,
             )
             if file_path is None:
                 file_path = self._default_path(task, folder)
@@ -1048,6 +1064,11 @@ class AsanaExporter:
             return False
         delta = datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)
         return delta.days <= self.settings.completed_within_days
+
+    def _create_overview(self) -> None:
+        path = self.vault_path / OVERVIEW_FILENAME
+        if not path.exists():
+            self.writer.write(path, overview_base())
 
     def _create_gitignore(self) -> None:
         """Ensure the vault has the exporter .gitignore entries."""

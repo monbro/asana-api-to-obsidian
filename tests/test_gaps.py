@@ -134,7 +134,6 @@ def test_attachments_of_tasks_and_subtasks_are_listed_separately(
     text = (vault / "Clients" / "Alpha.md").read_text()
     assert "![[Clients/attachments/one.pdf]]" in text
     assert "![[Clients/attachments/two.pdf]]" in text
-    assert "- **Attachments**: 1" in text
 
 
 def test_failed_attachment_listing_is_reported_and_retried(
@@ -164,6 +163,6 @@ def test_system_story_for_attachment_is_kept(tmp_path: Path, fake: FakeAsana) ->
 
     text = (export(tmp_path, fake).vault_path / "Clients" / "Alpha.md").read_text()
 
-    timeline = text.split("## Timeline / Comments")[1]
+    timeline = text.split("## Kommentare")[1]
     assert "contract.pdf" in timeline
     assert "completed this task" not in text

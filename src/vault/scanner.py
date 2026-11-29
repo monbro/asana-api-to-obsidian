@@ -132,7 +132,7 @@ class VaultScanner:
 
             # Section
             section_match = re.search(
-                r"\*\*Section\*\*:\s*(.+?)(?:\n|$)", content
+                r"\*\*(?:Section|Abschnitt)\*\*:\s*(.+?)(?:\n|$)", content
             )
             section = section_match.group(1).strip() if section_match else None
 
@@ -183,10 +183,10 @@ class VaultScanner:
 
     @staticmethod
     def _description(data: Dict, content: str) -> str:
-        """Return the ``Description`` and ``Notes`` sections of a task file."""
+        """Return the description section of a task file."""
         body = strip_zones(parse_frontmatter(content)[1] if data else content)
         sections = re.findall(
-            r"^## (?:Description|Notes)\n(.*?)(?=^## |^<details>|\Z)",
+            r"^## (?:Beschreibung|Description|Notes)\n(.*?)(?=^## |^<details>|^> \[!|\Z)",
             body,
             re.MULTILINE | re.DOTALL,
         )

@@ -9,14 +9,19 @@ by the caller and passed in.
 This makes the formatter completely testable without any mocks.
 """
 
-import json
 import logging
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.api.client import story_kind
 from src.config import SUBTASK_FETCH_DEPTH
-from src.export.frontmatter import build_task_frontmatter, render_frontmatter
+from src.export.frontmatter import (
+    build_task_frontmatter,
+    render_frontmatter,
+    without_empty,
+)
+from src.export.html_markdown import rich_text
 from src.export.zones import ENHANCER_ZONE, USER_ZONE
 from src.utils.files import sanitize_filename
 
@@ -53,110 +58,105 @@ class MarkdownFormatter:
         subtasks: Optional[List[Dict]] = None,
         nested_subtasks: Optional[Dict[str, List[Dict]]] = None,
         stories: Optional[List[Dict]] = None,
-        is_reference: bool = False,
         subtask_attachments: Optional[Dict[str, List[Dict[str, str]]]] = None,
         frontmatter: bool = True,
         history: Optional[List[Dict]] = None,
         subtask_depth: int = SUBTASK_FETCH_DEPTH,
         subtask_stories: Optional[Dict[str, List[Dict]]] = None,
+        data_path: Optional[str] = None,
     ) -> str:
         """Format a full task as Obsidian markdown.
+
+        Only what is worth reading goes into the file; the complete Asana data
+        is stored separately (*data_path*).
 
         Args:
             task:                    Full Asana task dict.
             project_name:            Human-readable project name.
-            downloaded_attachments:  List of ``{"name": ..., "path": ...}``
-                                     dicts for already-downloaded attachments.
-            subtasks:                Pre-fetched direct subtasks (level 1).
-            nested_subtasks:         Mapping of subtask GID →
-                                     pre-fetched sub-subtasks (level 2).
-            stories:                 Pre-fetched story list for this task.
-            is_reference:            True when generating a reference stub.
-            subtask_attachments:     Mapping of subtask GID →
-                                     downloaded attachment dicts for that subtask.
+            downloaded_attachments:  ``{"name", "path"}`` for downloaded files,
+                                     ``{"name", "url", "host"}`` for links.
+            subtasks:                Direct subtasks.
+            nested_subtasks:         Subtask GID → its subtasks.
+            stories:                 Comments and attachment events.
+            subtask_attachments:     Subtask GID → attachment dicts.
+            subtask_stories:         Subtask GID → comments.
+            data_path:               Vault-relative file with the raw data.
 
         Returns:
             Complete markdown string ready to write to disk.
         """
-        downloaded_attachments = downloaded_attachments or []
         subtasks = subtasks or []
         nested_subtasks = nested_subtasks or {}
-        stories = stories or []
-        subtask_attachments = subtask_attachments or {}
 
-        title = task.get("name", "Untitled")
-        description = task.get("description", "")
-        notes = task.get("notes", "")
-        completed = task.get("completed", False)
-        num_subtasks = task.get("num_subtasks", 0)
-        task_gid = task.get("gid", "")
-        html_notes = task.get("html_notes")
-
-        lines: List[str] = []
-
-        self._append_title(lines, title)
-        self._append_quick_info(lines, task)
-        lines.append("---\n")
-
-        if is_reference:
-            self._append_reference_note(lines)
-
-        self._append_description_notes(lines, description, notes, html_notes)
-        self._append_metadata(lines, task, project_name)
-        self._append_raw_json(lines, task)
-        self._append_custom_fields(lines, task.get("custom_fields", []))
-        self._append_attachments(lines, downloaded_attachments)
-        self._append_subtasks(
-            lines,
-            num_subtasks,
-            subtasks,
-            nested_subtasks,
-            subtask_attachments,
-            subtask_stories or {},
-        )
-        self._append_stories(lines, stories)
-        self._append_history(lines, history or [])
-        self._append_depth_hint(lines, subtasks, nested_subtasks, subtask_depth)
+        blocks = [
+            f"# {task.get('name', 'Untitled')}",
+            self._status_line(task),
+        ]
+        description = rich_text(task.get("html_notes"), task.get("notes"))
+        if description:
+            blocks.append(f"## Beschreibung\n\n{description}")
+        fields = self._custom_field_lines(task.get("custom_fields"))
+        if fields:
+            blocks.append("## Felder\n\n" + "\n".join(fields))
+        if downloaded_attachments:
+            lines = [self._attachment_line(a) for a in downloaded_attachments]
+            blocks.append("## Anhänge\n\n" + "\n".join(lines))
+        if subtasks:
+            lines = []
+            for subtask in subtasks:
+                sub_id = subtask.get("gid", "")
+                lines += self.format_subtask_markdown(
+                    subtask,
+                    nested_subtasks.get(sub_id, []),
+                    downloaded_attachments=(subtask_attachments or {}).get(sub_id),
+                    nested_subtask_attachments=subtask_attachments,
+                    subtask_map=nested_subtasks,
+                    subtask_stories=subtask_stories,
+                )
+            blocks.append("## Unteraufgaben\n\n" + "\n".join(lines))
+        blocks.append(self._depth_hint(subtasks, nested_subtasks, subtask_depth))
+        comments = self._comment_blocks(stories or [])
+        if comments:
+            blocks.append("## Kommentare\n\n" + "\n\n".join(comments))
+        blocks.append(self._history_block(history or []))
+        blocks.append(self._details_block(task, project_name, data_path))
 
         head = ""
         if frontmatter:
             head = render_frontmatter(
                 build_task_frontmatter(task, project_name, self._section_name(task))
             )
-        body = "\n".join(lines).rstrip("\n")
+        body = "\n\n".join(block for block in blocks if block)
         return f"{head}{body}\n\n{ENHANCER_ZONE}\n{USER_ZONE}"
 
-    @staticmethod
-    def _append_history(lines: List[str], history: List[Dict]) -> None:
+    def _history_block(self, history: List[Dict]) -> str:
         if not history:
-            return
-        lines += ["<details>", "<summary>Verlauf</summary>", ""]
+            return ""
+        lines = ["> [!note]- Verlauf"]
         for story in history:
-            when = (story.get("created_at") or "")[:10]
             who = (story.get("created_by") or {}).get("name") or "Asana"
             text = " ".join((story.get("text") or "").split())
-            lines.append(f"- {when} {who}: {text}")
-        lines += ["", "</details>", ""]
+            lines.append(f"> - {self._date(story.get('created_at'))} {who}: {text}")
+        return "\n".join(lines)
 
-    def _append_depth_hint(
+    def _depth_hint(
         self,
-        lines: List[str],
         subtasks: List[Dict],
         nested: Dict[str, List[Dict]],
         depth: int,
-    ) -> None:
+    ) -> str:
         """Link to Asana where subtasks below the fetched depth exist."""
         level = list(subtasks)
         for _ in range(depth - 1):
             level = [c for s in level for c in nested.get(s.get("gid", ""), [])]
         cut = [s for s in level if s.get("num_subtasks")]
         if not cut:
-            return
-        lines += ["## Weitere Unteraufgaben in Asana", ""]
+            return ""
+        lines = ["## Weitere Unteraufgaben in Asana", ""]
         for sub in cut:
             url = sub.get("permalink_url") or f"https://app.asana.com/0/0/{sub.get('gid')}"
             lines.append(f"- [{self.link_text(sub.get('name'))}]({url})")
-        lines.append("")
+        return "\n".join(lines)
 
     @staticmethod
     def link_text(name: Optional[str]) -> str:
@@ -180,115 +180,63 @@ class MarkdownFormatter:
         self,
         subtask: Dict[str, Any],
         nested_subtasks: Optional[List[Dict]] = None,
-        level: int = 3,
         downloaded_attachments: Optional[List[Dict[str, str]]] = None,
         nested_subtask_attachments: Optional[Dict[str, List[Dict[str, str]]]] = None,
         subtask_map: Optional[Dict[str, List[Dict]]] = None,
         subtask_stories: Optional[Dict[str, List[Dict]]] = None,
     ) -> List[str]:
-        """Format one subtask as readable Markdown with full visibility.
+        """Format one subtask as a checklist item with its content indented.
 
         Args:
-            subtask:                      Subtask dict from Asana API.
-            nested_subtasks:              Pre-fetched sub-subtasks (level 2+).
-                                          No recursive API call is made here.
-            level:                        Header level (3 = ###, 4 = ####, etc.).
-            downloaded_attachments:       Downloaded attachment dicts for this subtask.
-            subtask_map:                  Mapping of GID → children, for deeper levels.
-            nested_subtask_attachments:   Mapping of GID → attachment dicts for all
-                                          subtasks, passed down to child calls.
+            subtask:                     Subtask dict from Asana API.
+            nested_subtasks:             Its subtasks, already fetched.
+            downloaded_attachments:      Attachment dicts of this subtask.
+            nested_subtask_attachments:  GID → attachment dicts, for deeper levels.
+            subtask_map:                 GID → children, for deeper levels.
+            subtask_stories:             GID → comments.
 
         Returns:
             List of markdown lines.
         """
-        nested_subtasks = nested_subtasks or []
-        downloaded_attachments = downloaded_attachments or []
-        nested_subtask_attachments = nested_subtask_attachments or {}
-        lines: List[str] = []
+        gid = subtask.get("gid", "")
+        done = subtask.get("completed", False)
+        parts = [f"- [{'x' if done else ' '}] {' '.join((subtask.get('name') or 'Untitled').split())}"]
+        due = subtask.get("due_on") or subtask.get("due_at")
+        if due:
+            parts.append(f"📅 {self._date(due)}")
+        assignee = (subtask.get("assignee") or {}).get("name")
+        if assignee:
+            parts.append(f"👤 {assignee}")
+        if subtask.get("permalink_url"):
+            parts.append(f"[↗]({subtask['permalink_url']})")
 
-        title = subtask.get("name", "Untitled")
-        completed = subtask.get("completed", False)
-        completed_at = subtask.get("completed_at")
-        completed_by = subtask.get("completed_by") or {}
-        description = subtask.get("description", "")
-        notes = subtask.get("notes", "")
-        due_on = subtask.get("due_on")
-        due_at = subtask.get("due_at")
-        start_on = subtask.get("start_on")
-        start_at = subtask.get("start_at")
-        assignee = subtask.get("assignee") or {}
-        assignee_status = subtask.get("assignee_status")
-        created_at = subtask.get("created_at")
-        modified_at = subtask.get("modified_at")
-        resource_type = subtask.get("resource_type")
-        resource_subtype = subtask.get("resource_subtype")
-        approval_status = subtask.get("approval_status")
-        permalink = subtask.get("permalink_url", "")
-        task_gid = subtask.get("gid", "")
-        num_subtasks = subtask.get("num_subtasks", 0)
+        children: List[str] = []
+        if done and subtask.get("completed_at"):
+            by = (subtask.get("completed_by") or {}).get("name")
+            children.append(
+                f"Erledigt am {self._date(subtask['completed_at'])}"
+                + (f" von {by}" if by else "")
+            )
+        description = rich_text(subtask.get("html_notes"), subtask.get("notes"))
+        if description:
+            children += description.split("\n")
+        children += self._custom_field_lines(subtask.get("custom_fields"))
+        children += [self._attachment_line(a) for a in downloaded_attachments or []]
+        for block in self._comment_blocks((subtask_stories or {}).get(gid) or []):
+            # The empty line keeps adjacent callouts apart
+            children += ["", *block.split("\n")]
+        for child in nested_subtasks or []:
+            child_id = child.get("gid", "")
+            children += self.format_subtask_markdown(
+                child,
+                (subtask_map or {}).get(child_id, []),
+                downloaded_attachments=(nested_subtask_attachments or {}).get(child_id),
+                nested_subtask_attachments=nested_subtask_attachments,
+                subtask_map=subtask_map,
+                subtask_stories=subtask_stories,
+            )
 
-        checkbox = "✅" if completed else "⏳"
-        header_prefix = "#" * level
-
-        lines.append(f"{header_prefix} {checkbox} {title}")
-        lines.append("")
-
-        info_line = self._build_subtask_info_bar(
-            due_on,
-            due_at,
-            start_on,
-            start_at,
-            assignee,
-            assignee_status,
-            num_subtasks,
-        )
-        if info_line:
-            lines.append(info_line)
-            lines.append("")
-
-        # Description/Notes: every line stays inside the quote
-        for text in (description, notes if notes != description else ""):
-            if text:
-                lines += [f"> {line}".rstrip() for line in text.rstrip().split("\n")]
-                lines.append("")
-
-        fields = self._custom_field_lines(subtask.get("custom_fields"))
-        if fields:
-            lines += [*fields, ""]
-
-        self._append_subtask_attachments(lines, header_prefix, downloaded_attachments)
-        self._append_subtask_metadata(
-            lines,
-            created_at,
-            modified_at,
-            completed_at,
-            completed_by,
-            approval_status,
-            resource_subtype,
-            task_gid,
-            permalink,
-        )
-
-        self._append_nested_subtasks(
-            lines,
-            header_prefix,
-            nested_subtasks,
-            level,
-            nested_subtask_attachments,
-            subtask_map,
-            subtask_stories,
-        )
-
-        comments = (subtask_stories or {}).get(task_gid) or []
-        if comments:
-            lines += [f"{header_prefix}# Comments", ""]
-            for story in sorted(comments, key=lambda s: s.get("created_at", "")):
-                author = (story.get("created_by") or {}).get("name", "Unknown")
-                when = (story.get("created_at") or "")[:10] or "Unknown"
-                if story.get("text"):
-                    lines += [f"**{when} - {author}**", "", story["text"], ""]
-
-        return lines
+        return [" · ".join(parts)] + [f"    {line}".rstrip() for line in children]
 
     def format_reference_file(
         self,
@@ -309,9 +257,6 @@ class MarkdownFormatter:
             Markdown string for the reference file.
         """
         task_name = task.get("name", "Untitled")
-        completed = task.get("completed", False)
-        assignee = (task.get("assignee") or {}).get("name") or "Unassigned"
-        due_on = task.get("due_on") or "No due date"
 
         if main_path:
             main_link = self.wikilink(main_path, primary_project_name)
@@ -325,20 +270,13 @@ class MarkdownFormatter:
         data["asana_project_gid"] = current_project_gid or None
         data["original_project"] = primary_project_name
 
-        return f"""{render_frontmatter(data)}
+        return f"""{render_frontmatter(without_empty(data))}
 # {task_name}
 
-> **This is a reference to a task in another project.**
-> **Main file location:** {main_link}
+> [!info] Verweis auf eine Aufgabe in einem anderen Projekt
+> Die vollständige Datei: {main_link}
 
-## Quick Info
-- **Status**: {'✅ Completed' if completed else '⏳ Pending'}
-- **Assigned to**: {assignee}
-- **Due**: {due_on}
-
----
-
-**To edit this task, open the main file in {primary_project_name} project.**
+{self._status_line(task)}
 """
 
     def format_project_index(
@@ -443,7 +381,7 @@ class MarkdownFormatter:
             "created": (project.get("created_at") or "")[:10] or None,
             "modified": (project.get("modified_at") or "")[:10] or None,
         }
-        content = f"{render_frontmatter(data)}\n# {name}\n\n"
+        content = f"{render_frontmatter(without_empty(data))}\n# {name}\n\n"
         owner = (project.get("owner") or {}).get("name")
         if owner:
             content += f"**Owner**: {owner}\n\n"
@@ -536,89 +474,92 @@ class MarkdownFormatter:
     # Private helper methods
     # ------------------------------------------------------------------
 
-    def _format_quick_info_bar(self, task: Dict[str, Any]) -> str:
-        """Return the one-line quick info bar (status, due, assignee, section)."""
-        completed = task.get("completed", False)
-        due_on = task.get("due_on")
-        due_at = task.get("due_at")
+    @staticmethod
+    def _date(value: Optional[str]) -> str:
+        """Return an ISO date or timestamp as ``dd.mm.yyyy``."""
+        try:
+            return date.fromisoformat((value or "")[:10]).strftime("%d.%m.%Y")
+        except ValueError:
+            return value or "Unbekannt"
+
+    def _status_line(self, task: Dict[str, Any]) -> str:
+        parts = ["✅ Erledigt" if task.get("completed") else "⏳ Offen"]
+        due = task.get("due_on") or task.get("due_at")
+        if due:
+            parts.append(f"📅 {self._date(due)}")
         assignee = (task.get("assignee") or {}).get("name")
-        memberships = task.get("memberships") or []
-        section_name = None
-        if memberships:
-            section_name = ((memberships[0].get("section") or {}).get("name"))
-
-        icon = "✅" if completed else "⏳"
-        text = "Done" if completed else "Pending"
-        bar = f"{icon} **{text}**"
-
-        if due_on or due_at:
-            bar += f" • 📅 {due_on or due_at[:10]}"
         if assignee:
-            bar += f" • 👤 {assignee}"
-        if section_name:
-            bar += f" • 📍 {section_name}"
+            parts.append(f"👤 {assignee}")
+        section = self._section_name(task)
+        if section:
+            parts.append(f"📍 {section}")
+        if task.get("permalink_url"):
+            parts.append(f"[In Asana öffnen]({task['permalink_url']})")
+        return " • ".join(parts)
 
-        return bar
+    def _comment_blocks(self, stories: List[Dict]) -> List[str]:
+        """One callout per comment, one line per added attachment."""
+        blocks = []
+        for story in sorted(stories, key=lambda s: s.get("created_at") or ""):
+            kind = story_kind(story)
+            author = (story.get("created_by") or {}).get("name", "Unbekannt")
+            heading = f"{author} · {self._date(story.get('created_at'))}"
+            if kind == "comment":
+                text = rich_text(story.get("html_text"), story.get("text"))
+                if text:
+                    quoted = [f"> {line}".rstrip() for line in text.split("\n")]
+                    blocks.append("\n".join([f"> [!quote] {heading}", *quoted]))
+            elif kind == "attachment_added":
+                name = (story.get("attachment") or {}).get("name") or story.get("text")
+                blocks.append(f"📎 {heading}: {name or 'Anhang hinzugefügt'}")
+        return blocks
 
-    def _append_title(self, lines: List[str], title: str) -> None:
-        lines.append(f"# {title}\n")
+    def _details_block(
+        self, task: Dict[str, Any], project_name: str, data_path: Optional[str]
+    ) -> str:
+        """The collapsed callout with everything else about the task."""
+        def person(value: Optional[Dict]) -> str:
+            value = value or {}
+            name = value.get("name") or ""
+            email = value.get("email")
+            return f"{name} ({email})" if name and email else name
 
-    def _append_quick_info(self, lines: List[str], task: Dict[str, Any]) -> None:
-        lines.append(self._format_quick_info_bar(task) + "\n")
+        def when(value: Optional[str], who: Optional[Dict] = None) -> str:
+            by = (who or {}).get("name")
+            if not value:
+                return ""
+            return self._date(value) + (f" von {by}" if by else "")
 
-    def _append_reference_note(self, lines: List[str]) -> None:
-        lines.append("ℹ️ **Note**: This is a reference to the main task file.\n")
-        lines.append("See the main file for full details and updates.\n\n")
-
-    def _append_description_notes(
-        self,
-        lines: List[str],
-        description: str,
-        notes: str,
-        html_notes: Optional[str],
-    ) -> None:
-        if description:
-            lines.append("## Description\n")
-            lines.append(f"{description}\n")
-        if notes:
-            lines.append("## Notes\n")
-            lines.append(f"{notes}\n")
-        if html_notes and html_notes != notes:
-            lines.append("<details>")
-            lines.append("<summary>Notes (HTML)</summary>\n")
-            lines.append("```html")
-            lines.append(html_notes)
-            lines.append("```")
-            lines.append("</details>\n")
-
-    def _append_metadata(
-        self,
-        lines: List[str],
-        task: Dict[str, Any],
-        project_name: str,
-    ) -> None:
-        lines.append("## Metadata\n")
-        lines.extend(self._format_dates_section(task))
-        lines.extend(self._format_people_section(task))
-        lines.extend(self._format_org_section(task, project_name))
-        lines.extend(self._format_technical_section(task))
-
-    def _append_raw_json(self, lines: List[str], task: Dict[str, Any]) -> None:
-        lines.append("<details>")
-        lines.append("<summary>Raw Asana Data (JSON)</summary>\n")
-        lines.append("```json")
-        lines.append(json.dumps(task, indent=2, ensure_ascii=False, sort_keys=True))
-        lines.append("```")
-        lines.append("</details>\n")
-
-    def _append_custom_fields(
-        self,
-        lines: List[str],
-        custom_fields: List[Dict[str, Any]],
-    ) -> None:
-        fields = self._custom_field_lines(custom_fields)
-        if fields:
-            lines += ["## Custom Fields\n", *fields, ""]
+        others = ", ".join(
+            p["name"] for p in task.get("projects") or []
+            if p.get("name") and p["name"] != project_name
+        )
+        tags = " ".join(
+            f"#{t['name'].replace(' ', '-').lower()}"
+            for t in task.get("tags") or []
+            if t.get("name")
+        )
+        subtype = task.get("resource_subtype")
+        rows = [
+            ("Projekt", project_name),
+            ("Abschnitt", self._section_name(task)),
+            ("Auch in", others),
+            ("Übergeordnet", (task.get("parent") or {}).get("name")),
+            ("Zuständig", person(task.get("assignee"))),
+            ("Erstellt", when(task.get("created_at"), task.get("created_by"))),
+            ("Geändert", when(task.get("modified_at"))),
+            ("Start", when(task.get("start_on") or task.get("start_at"))),
+            ("Erledigt", when(task.get("completed_at"), task.get("completed_by"))),
+            ("Follower", ", ".join(f["name"] for f in task.get("followers") or [] if f.get("name"))),
+            ("Tags", tags),
+            ("Typ", subtype if subtype != "default_task" else None),
+            ("Genehmigung", task.get("approval_status")),
+            # The GID index relies on this line when there is no frontmatter
+            ("Asana ID", f"`{task['gid']}`" if task.get("gid") else None),
+            ("Rohdaten", f"`{data_path}`" if data_path else None),
+        ]
+        lines = [f"> - **{label}**: {value}" for label, value in rows if value]
+        return "\n".join(["> [!info]- Details", *lines])
 
     @staticmethod
     def _custom_field_lines(custom_fields: Optional[List[Dict]]) -> List[str]:
@@ -641,17 +582,6 @@ class MarkdownFormatter:
                 lines.append(f"- **{field.get('name', 'Unknown')}**: {value}")
         return lines
 
-    def _append_attachments(
-        self,
-        lines: List[str],
-        downloaded_attachments: List[Dict[str, str]],
-    ) -> None:
-        if downloaded_attachments:
-            lines.append("## Attachments\n")
-            for att in downloaded_attachments:
-                lines.append(self._attachment_line(att))
-            lines.append("")
-
     def _attachment_line(self, attachment: Dict[str, str]) -> str:
         if "path" in attachment:
             return f"![[{attachment['path']}]]"
@@ -660,281 +590,3 @@ class MarkdownFormatter:
         if not attachment.get("url"):
             return f"- {name} (bei {host}, kein Link verfügbar)"
         return f"- [{name}](<{attachment['url']}>) ({host})"
-
-    def _append_subtasks(
-        self,
-        lines: List[str],
-        num_subtasks: int,
-        subtasks: List[Dict],
-        nested_subtasks: Dict[str, List[Dict]],
-        subtask_attachments: Dict[str, List[Dict[str, str]]],
-        subtask_stories: Dict[str, List[Dict]],
-    ) -> None:
-        if num_subtasks > 0 or subtasks:
-            lines.append("## 📋 Subtasks\n")
-            if subtasks:
-                for subtask in subtasks:
-                    sub_id = subtask.get("gid", "")
-                    sub_nested = nested_subtasks.get(sub_id, [])
-                    lines.extend(self.format_subtask_markdown(
-                        subtask,
-                        sub_nested,
-                        level=3,
-                        downloaded_attachments=subtask_attachments.get(sub_id, []),
-                        nested_subtask_attachments=subtask_attachments,
-                        subtask_map=nested_subtasks,
-                        subtask_stories=subtask_stories,
-                    ))
-                    lines.append("")
-            else:
-                lines.append("*No subtasks found.*\n")
-
-    def _append_stories(self, lines: List[str], stories: List[Dict]) -> None:
-        if stories:
-            lines.append("## Timeline / Comments\n")
-            for story in sorted(stories, key=lambda s: s.get("created_at", "")):
-                lines.extend(self._format_story(story))
-
-    def _build_subtask_info_bar(
-        self,
-        due_on: Optional[str],
-        due_at: Optional[str],
-        start_on: Optional[str],
-        start_at: Optional[str],
-        assignee: Dict[str, Any],
-        assignee_status: Optional[str],
-        num_subtasks: int,
-    ) -> Optional[str]:
-        info_items = []
-        if due_on or due_at:
-            info_items.append(f"📅 **Due**: {due_on or due_at[:10]}")
-        if start_on or start_at:
-            info_items.append(f"🟢 **Start**: {start_on or start_at[:10]}")
-        if assignee.get("name"):
-            info_items.append(f"👤 **Assigned to**: {assignee['name']}")
-        if assignee_status:
-            info_items.append(f"📊 **Status**: {assignee_status}")
-        if num_subtasks > 0:
-            info_items.append(f"📌 **Sub-subtasks**: {num_subtasks}")
-
-        if info_items:
-            return " | ".join(info_items)
-        return None
-
-    def _append_subtask_attachments(
-        self,
-        lines: List[str],
-        header_prefix: str,
-        downloaded_attachments: List[Dict[str, str]],
-    ) -> None:
-        if downloaded_attachments:
-            lines.append(f"{header_prefix}# Attachments")
-            lines.append("")
-            for att in downloaded_attachments:
-                lines.append(self._attachment_line(att))
-            lines.append("")
-
-    def _append_subtask_metadata(
-        self,
-        lines: List[str],
-        created_at: Optional[str],
-        modified_at: Optional[str],
-        completed_at: Optional[str],
-        completed_by: Dict[str, Any],
-        approval_status: Optional[str],
-        resource_subtype: Optional[str],
-        task_gid: str,
-        permalink: str,
-    ) -> None:
-        metadata_rows = []
-        if created_at:
-            metadata_rows.append(f"| Created | {created_at[:10]} {created_at[11:19]} |")
-        if modified_at:
-            metadata_rows.append(f"| Modified | {modified_at[:10]} {modified_at[11:19]} |")
-        if completed_at:
-            metadata_rows.append(f"| Completed | {completed_at[:10]} {completed_at[11:19]} |")
-        if completed_by.get("name"):
-            metadata_rows.append(f"| Completed by | {completed_by['name']} |")
-        if approval_status:
-            metadata_rows.append(f"| Approval Status | {approval_status} |")
-        if resource_subtype and resource_subtype != "default_task":
-            metadata_rows.append(f"| Task Type | {resource_subtype} |")
-        if task_gid:
-            metadata_rows.append(f"| Asana ID | `{task_gid}` |")
-        if permalink:
-            metadata_rows.append(f"| Link | [Open in Asana]({permalink}) |")
-
-        if metadata_rows:
-            lines.append("| Field | Value |")
-            lines.append("|-------|-------|")
-            lines.extend(metadata_rows)
-            lines.append("")
-
-    def _append_nested_subtasks(
-        self,
-        lines: List[str],
-        header_prefix: str,
-        nested_subtasks: List[Dict],
-        level: int,
-        nested_subtask_attachments: Dict[str, List[Dict[str, str]]],
-        subtask_map: Optional[Dict[str, List[Dict]]] = None,
-        subtask_stories: Optional[Dict[str, List[Dict]]] = None,
-    ) -> None:
-        if nested_subtasks:
-            lines.append(f"{header_prefix}# Sub-subtasks")
-            lines.append("")
-            for sub in nested_subtasks:
-                sub_id = sub.get("gid", "")
-                lines.extend(self.format_subtask_markdown(
-                    sub,
-                    (subtask_map or {}).get(sub_id, []),
-                    level + 1,
-                    downloaded_attachments=nested_subtask_attachments.get(sub_id, []),
-                    nested_subtask_attachments=nested_subtask_attachments,
-                    subtask_map=subtask_map,
-                    subtask_stories=subtask_stories,
-                ))
-                lines.append("")
-
-    def _format_dates_section(self, task: Dict[str, Any]) -> List[str]:
-        """Return lines for the ### Dates metadata sub-section."""
-        created_at = task.get("created_at", "")
-        modified_at = task.get("modified_at", "")
-        start_on = task.get("start_on")
-        start_at = task.get("start_at")
-        due_on = task.get("due_on")
-        due_at = task.get("due_at")
-        completed_at = task.get("completed_at", "")
-
-        rows = []
-        if created_at:
-            rows.append(f"| Created | {created_at[:10]} {created_at[11:19]} |")
-        if modified_at:
-            rows.append(f"| Modified | {modified_at[:10]} {modified_at[11:19]} |")
-        if start_on or start_at:
-            rows.append(f"| Start Date | {start_on or start_at[:10]} |")
-        if due_on or due_at:
-            rows.append(f"| Due Date | {due_on or due_at[:10]} |")
-        if completed_at:
-            rows.append(f"| Completed | {completed_at[:10]} {completed_at[11:19]} |")
-
-        if not rows:
-            return []
-
-        lines = ["### Dates\n", "| Field | Value |", "|-------|-------|"]
-        lines.extend(rows)
-        lines.append("")
-        return lines
-
-    def _format_people_section(self, task: Dict[str, Any]) -> List[str]:
-        """Return lines for the ### People metadata sub-section."""
-        created_by = (task.get("created_by") or {})
-        assignee = (task.get("assignee") or {})
-        completed_by = (task.get("completed_by") or {})
-        followers = task.get("followers") or []
-
-        items = []
-        if created_by.get("name"):
-            items.append(f"- **Created by**: {created_by['name']}")
-        if assignee.get("name"):
-            info = assignee["name"]
-            if assignee.get("email"):
-                info += f" ({assignee['email']})"
-            items.append(f"- **Assigned to**: {info}")
-        if completed_by.get("name"):
-            info = completed_by["name"]
-            if completed_by.get("email"):
-                info += f" ({completed_by['email']})"
-            items.append(f"- **Completed by**: {info}")
-        if followers:
-            names = ", ".join(f.get("name", "Unknown") for f in followers if f.get("name"))
-            if names:
-                items.append(f"- **Followers** ({len(followers)}): {names}")
-
-        if not items:
-            return []
-
-        return ["### People\n"] + items + [""]
-
-    def _format_org_section(self, task: Dict[str, Any], project_name: str) -> List[str]:
-        """Return lines for the ### Organization metadata sub-section."""
-        memberships = task.get("memberships") or []
-        section_name = None
-        if memberships:
-            section_name = ((memberships[0].get("section") or {}).get("name"))
-
-        parent = (task.get("parent") or {})
-        projects = task.get("projects") or []
-        tags = task.get("tags") or []
-
-        items = [f"- **Project**: {project_name}"]
-        if section_name:
-            items.append(f"- **Section**: {section_name}")
-        if parent.get("name"):
-            items.append(f"- **Parent Task**: {parent['name']}")
-        if len(projects) > 1:
-            others = ", ".join(
-                p["name"] for p in projects if p.get("name") and p["name"] != project_name
-            )
-            if others:
-                items.append(f"- **Also in**: {others}")
-        if tags:
-            tag_str = " ".join(
-                f"#{t.get('name', '').replace(' ', '-').lower()}"
-                for t in tags
-                if t.get("name")
-            )
-            if tag_str:
-                items.append(f"- **Tags**: {tag_str}")
-
-        return ["### Organization\n"] + items + [""]
-
-    def _format_technical_section(self, task: Dict[str, Any]) -> List[str]:
-        """Return lines for the ### Technical Information metadata sub-section."""
-        items = [f"- **Completed**: {task.get('completed', False)}"]
-
-        for key, label in [
-            ("resource_type", "Resource Type"),
-            ("resource_subtype", "Task Type"),
-            ("assignee_status", "Assignee Status"),
-            ("approval_status", "Approval Status"),
-        ]:
-            val = task.get(key)
-            if val and val != "default_task":
-                items.append(f"- **{label}**: {val}")
-
-        task_gid = task.get("gid", "")
-        if task_gid:
-            items.append(f"- **Asana ID**: `{task_gid}`")
-        items.append(f"- **Subtasks**: {task.get('num_subtasks', 0)}")
-        items.append(f"- **Attachments**: {task.get('num_attachments', 0)}")
-
-        permalink = task.get("permalink_url")
-        if permalink:
-            items.append(f"- **Link**: [Open in Asana]({permalink})")
-
-        return ["### Technical Information\n"] + items + [""]
-
-    def _format_story(self, story: Dict[str, Any]) -> List[str]:
-        """Return lines for a single story (comment or attachment event)."""
-        kind = story_kind(story)
-        created_by = (story.get("created_by") or {})
-        created_at = story.get("created_at", "")
-        date_str = created_at[:10] if created_at else "Unknown"
-        author = created_by.get("name", "Unknown") if created_by else "Unknown"
-
-        lines: List[str] = []
-        if kind == "comment":
-            text = story.get("text", "")
-            if text:
-                lines.append(f"### {date_str} - {author}\n")
-                lines.append(f"{text}\n")
-        elif kind == "attachment_added":
-            att_name = (story.get("attachment") or {}).get("name")
-            lines.append(f"### {date_str} - {author}\n")
-            if att_name:
-                lines.append(f"Added attachment: {att_name}\n")
-            else:
-                lines.append(f"{story.get('text') or 'Added an attachment'}\n")
-
-        return lines

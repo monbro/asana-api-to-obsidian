@@ -23,19 +23,17 @@ class TestFormatTaskMarkdown:
     def test_pending_status_icon(self, fmt: MarkdownFormatter) -> None:
         task = make_task(completed=False)
         md = fmt.format_task_markdown(task, "Clients")
-        assert "⏳" in md
-        assert "Pending" in md
+        assert "⏳ Offen" in md
 
     def test_completed_status_icon(self, fmt: MarkdownFormatter) -> None:
         task = make_task(completed=True)
         md = fmt.format_task_markdown(task, "Clients")
-        assert "✅" in md
-        assert "Done" in md
+        assert "✅ Erledigt" in md
 
     def test_due_date_in_quick_info(self, fmt: MarkdownFormatter) -> None:
         task = make_task(due_on="2024-06-15")
         md = fmt.format_task_markdown(task, "Clients")
-        assert "2024-06-15" in md
+        assert "15.06.2024" in md
 
     def test_assignee_in_quick_info(self, fmt: MarkdownFormatter) -> None:
         task = make_task(assignee_name="Alice")
@@ -45,14 +43,14 @@ class TestFormatTaskMarkdown:
     def test_no_attachments_section_when_empty(self, fmt: MarkdownFormatter) -> None:
         task = make_task()
         md = fmt.format_task_markdown(task, "Clients", downloaded_attachments=[])
-        assert "## Attachments" not in md
+        assert "## Anhänge" not in md
 
     def test_attachments_section_present(self, fmt: MarkdownFormatter) -> None:
         task = make_task()
         md = fmt.format_task_markdown(
             task, "Clients", downloaded_attachments=[{"name": "img.png", "path": "attachments/img.png"}]
         )
-        assert "## Attachments" in md
+        assert "## Anhänge" in md
         assert "img.png" in md
 
     def test_notes_section(self, fmt: MarkdownFormatter) -> None:
@@ -63,7 +61,7 @@ class TestFormatTaskMarkdown:
     def test_no_subtasks_section_when_zero(self, fmt: MarkdownFormatter) -> None:
         task = make_task(subtasks=0)
         md = fmt.format_task_markdown(task, "Clients", subtasks=[])
-        assert "## 📋 Subtasks" not in md
+        assert "## Unteraufgaben" not in md
 
     def test_subtask_present(self, fmt: MarkdownFormatter) -> None:
         task = make_task(subtasks=1)
@@ -83,20 +81,19 @@ class TestFormatSubtaskMarkdown:
         subtask = make_task(completed=False, name="Do it")
         lines = fmt.format_subtask_markdown(subtask)
         md = "\n".join(lines)
-        assert "⏳" in md
-        assert "Do it" in md
+        assert md.startswith("- [ ] Do it")
 
     def test_checkbox_completed(self, fmt: MarkdownFormatter) -> None:
         subtask = make_task(completed=True, name="Done it")
         lines = fmt.format_subtask_markdown(subtask)
         md = "\n".join(lines)
-        assert "✅" in md
+        assert md.startswith("- [x] Done it")
 
-    def test_markdown_headers_present(self, fmt: MarkdownFormatter) -> None:
+    def test_subtasks_add_no_headings(self, fmt: MarkdownFormatter) -> None:
         subtask = make_task(name="Test Task")
         lines = fmt.format_subtask_markdown(subtask)
         md = "\n".join(lines)
-        assert "###" in md
+        assert "###" not in md
         assert "Test Task" in md
 
     def test_nested_subtasks_appear(self, fmt: MarkdownFormatter) -> None:
@@ -117,12 +114,12 @@ class TestFormatReferenceFile:
     def test_reference_pending_status(self, fmt: MarkdownFormatter) -> None:
         task = make_task(completed=False)
         ref = fmt.format_reference_file(task, "B", "A")
-        assert "Pending" in ref
+        assert "⏳ Offen" in ref
 
     def test_reference_completed_status(self, fmt: MarkdownFormatter) -> None:
         task = make_task(completed=True)
         ref = fmt.format_reference_file(task, "B", "A")
-        assert "Completed" in ref
+        assert "✅ Erledigt" in ref
 
 
 class TestFormatProjectIndex:

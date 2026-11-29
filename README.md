@@ -76,7 +76,9 @@ Vault/
 │   └── attachments/
 ├── _My Tasks/                    # eigene Tasks ohne Projekt
 ├── _Archive/                     # Entferntes, Erledigtes, archivierte Projekte
-├── _Backups/                     # Sicherungen vor jedem Verschieben
+├── _Backups/                     # Sicherungen vor Verschieben und Überschreiben
+├── _Data/                        # vollständige Asana-Daten je Task (JSON)
+├── Übersicht.base                # Tabellen für Obsidians „Bases“
 ├── _Reports/                     # Export-Report.md, history/, logs/, Aktionsprotokolle
 ├── .asana_export_state.json      # State (nicht löschen)
 ├── .asana_export_summary.json
@@ -90,7 +92,14 @@ mit Link dorthin. Alle Wikilinks sind vault-relativ.
 
 Felder: `asana_gid`, `asana_url`, `type` (`task`/`reference`/`project`/`hub`), `status` (`open`/`completed`/`removed`),
 `project`, `section`, `assignee`, `due`, `start`, `created`, `modified`, `completed_at`, `asana_tags`, `custom_fields`,
-`tags`, `related`.
+`tags`, `related`. Felder ohne Wert werden weggelassen.
+
+`Übersicht.base` zeigt offene Tasks je Projekt, Überfälliges, die nächsten 7 Tage und Erledigtes. Dafür muss in
+Obsidian unter „Core plugins“ **Bases** aktiv sein. Die Datei wird nur einmal angelegt; deine Änderungen bleiben.
+Um sie neu erzeugen zu lassen, lösche sie.
+
+Für ein ruhigeres Bild in Obsidian: „Show inline title“ ausschalten (der Titel steht schon in der Datei) und
+„Properties in document“ auf „Hidden“ stellen.
 
 Beispiele für das Plugin Dataview:
 

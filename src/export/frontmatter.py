@@ -25,9 +25,9 @@ def build_task_frontmatter(
     custom_fields = {
         f["name"]: f.get("display_value")
         for f in task.get("custom_fields") or []
-        if f.get("name")
+        if f.get("name") and f.get("display_value") not in (None, "")
     }
-    return {
+    return without_empty({
         "asana_gid": str(task.get("gid") or "") or None,
         "asana_url": task.get("permalink_url") or None,
         "type": kind,
@@ -44,7 +44,12 @@ def build_task_frontmatter(
         "custom_fields": custom_fields,
         "tags": ["asana"],
         "related": [],
-    }
+    })
+
+
+def without_empty(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop properties without a value; Obsidian would show them as "Empty"."""
+    return {k: v for k, v in data.items() if v not in (None, "", [], {})}
 
 
 def _as_date(value: Optional[str]) -> Optional[date]:

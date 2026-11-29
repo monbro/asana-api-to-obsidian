@@ -89,17 +89,17 @@ def test_subtask_comments_are_exported(tmp_path, fake) -> None:
     make_exporter(tmp_path, fake).export_workspace()
 
     text = _read(tmp_path / "vault", "Alpha/Task.md")
-    assert "Notiz zum Subtask\nzweite Zeile" in text
+    assert "    > [!quote] Coach · 01.01.2026\n    > Notiz zum Subtask\n    > zweite Zeile" in text
     assert "Notiz ganz unten" in text
 
 
-def test_subtask_notes_stay_quoted(tmp_path, fake) -> None:
+def test_subtask_notes_stay_inside_the_item(tmp_path, fake) -> None:
     fake.add_project("p1", "Alpha")
     fake.add_task("1", "Task", ["p1"])
     fake.add_task("2", "Sub", parent="1", notes="eins\n# zwei")
     make_exporter(tmp_path, fake).export_workspace()
 
-    assert "> eins\n> # zwei" in _read(tmp_path / "vault", "Alpha/Task.md")
+    assert "    eins\n    # zwei" in _read(tmp_path / "vault", "Alpha/Task.md")
 
 
 def test_overwritten_local_edit_is_backed_up(tmp_path, fake) -> None:
@@ -108,7 +108,7 @@ def test_overwritten_local_edit_is_backed_up(tmp_path, fake) -> None:
     vault = tmp_path / "vault"
     make_exporter(tmp_path, fake).export_workspace()
     path = vault / "Alpha" / "Task.md"
-    path.write_text(path.read_text(encoding="utf-8").replace("## Notes\n", "## Notes\nmine\n"), encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8").replace("## Beschreibung\n", "## Beschreibung\nmine\n"), encoding="utf-8")
 
     fake.update_task("1", notes="new")
     make_exporter(tmp_path, fake).export_workspace()
@@ -134,7 +134,7 @@ def test_edit_is_backed_up_after_state_rebuild(tmp_path, fake) -> None:
     vault = tmp_path / "vault"
     make_exporter(tmp_path, fake).export_workspace()
     path = vault / "Alpha" / "Task.md"
-    path.write_text(path.read_text(encoding="utf-8").replace("## Metadata", "mine\n\n## Metadata"), encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8").replace("> [!info]- Details", "mine\n\n> [!info]- Details"), encoding="utf-8")
 
     make_exporter(tmp_path, fake, rebuild_state=True).export_workspace()
 

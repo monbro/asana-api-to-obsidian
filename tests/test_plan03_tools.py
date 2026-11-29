@@ -152,7 +152,7 @@ def test_related_items_are_updated(tmp_path: Path, fake: FakeAsana) -> None:
     other.write_text(other.read_text().replace("# Garden planning autumn", "# Taxes"))
     VaultEnhancer(vault).run_all()
 
-    assert parse_frontmatter(path.read_text())[0]["related"] == []
+    assert "related" not in parse_frontmatter(path.read_text())[0]
     assert extract_zones(path.read_text())["enhancer"] == ""
 
 
