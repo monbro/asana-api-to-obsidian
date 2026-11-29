@@ -26,7 +26,9 @@ Kein Entry-Point ruft die Schreibfunktionen heute auf. Sie sind nur über eigene
 ## Aufgaben (in dieser Reihenfolge)
 
 ### S3 – Wächter-Tests zuerst
-- [ ] offen
+- [x] erledigt
+
+Erledigt: 2026-11-29, `tests/test_read_only_guard.py` angelegt. `test_token_not_in_logs` war schon vor S1 grün. Der Quelltext-Scan nimmt auch `client.py` nicht aus (strenger als geplant, die Überschreibungen treffen die Regex nicht) und sucht zusätzlich nach `.request("POST"` u. ä.
 
 Lege `tests/test_read_only_guard.py` an. Die Tests schlagen zunächst fehl. Das ist erwartet.
 
@@ -45,7 +47,9 @@ Lege `tests/test_read_only_guard.py` an. Die Tests schlagen zunächst fehl. Das 
 **Fertig wenn:** Datei existiert, Tests laufen und schlagen aus den erwarteten Gründen fehl.
 
 ### S1 – Read-only-Sperre im HTTP-Client
-- [ ] offen · Abhängig von: S3
+- [x] erledigt · Abhängig von: S3
+
+Erledigt: 2026-11-29, `ReadOnlySession` blockiert zusätzlich `send()`, damit vorbereitete Requests die Sperre nicht umgehen.
 
 1. In `src/api/client.py`:
    - `class AsanaWriteBlockedError(RuntimeError)` definieren.
@@ -63,7 +67,9 @@ Lege `tests/test_read_only_guard.py` an. Die Tests schlagen zunächst fehl. Das 
 **Fertig wenn:** S3.1, S3.2 und S3.5 grün.
 
 ### S2 – Schreibfunktionen entfernen
-- [ ] offen · Abhängig von: S1
+- [x] erledigt · Abhängig von: S1
+
+Erledigt: 2026-11-29, Schreibfunktionen entfernt, `write_asana_cleanup_proposal()` ergänzt. Offen: `VaultScanner` überspringt `_Reports/` noch nicht (kommt mit `SKIP_DIRS` in Plan 03).
 
 1. `AsanaApiClient.delete_task()` und `AsanaApiClient.remove_task_from_project()` löschen, ebenso den Abschnittskommentar
    „Destructive / write endpoints“. Die Git-Historie bewahrt den Code. Keinen Stub hinterlassen.
@@ -80,7 +86,9 @@ Lege `tests/test_read_only_guard.py` an. Die Tests schlagen zunächst fehl. Das 
 **Fertig wenn:** S3.3 und S3.4 grün; `grep -rn "delete_task\|remove_task" src/` liefert keine Treffer.
 
 ### S5 – Token nicht an fremde Hosts senden
-- [ ] offen · Abhängig von: S1
+- [x] erledigt · Abhängig von: S1
+
+Erledigt: 2026-11-29, Der Token geht nur an `https://app.asana.com` (zusätzlich zum Host wird HTTPS verlangt).
 
 1. Im Client eine zweite `ReadOnlySession` ohne `Authorization`-Header: `self._download_session`.
 2. Hilfsfunktion `_session_for(url)`: Host ist `app.asana.com` (exakt) → `self._session`, sonst `self._download_session`.
@@ -91,7 +99,9 @@ Lege `tests/test_read_only_guard.py` an. Die Tests schlagen zunächst fehl. Das 
 **Fertig wenn:** Test grün. Plan 02/R6 setzt darauf auf.
 
 ### S4 – Hinweise zu Token-Rechten
-- [ ] offen · Abhängig von: S2
+- [x] erledigt · Abhängig von: S2
+
+Erledigt: 2026-11-29, Recherche: Für PATs ist keine Einschränkung auf Leserechte dokumentiert, Scopes gibt es für OAuth-Apps. README-Hinweis ergänzt. Quellen: https://developers.asana.com/docs/personal-access-token und https://developers.asana.com/docs/oauth-scopes (beide äußern sich nicht ausdrücklich zu PAT-Scopes); Drittquelle ohne PAT-Scope-Auswahl: https://archestra.ai/docs/knowledge/connectors/asana
 
 1. Prüfe per Websuche (nicht per API-Aufruf), ob Asana für Personal Access Tokens Lese-Scopes anbietet.
 2. Ergebnis in `README.md` unter „Installation → Asana Personal Access Token erstellen“ eintragen:
@@ -104,8 +114,8 @@ Lege `tests/test_read_only_guard.py` an. Die Tests schlagen zunächst fehl. Das 
 
 ## Abschluss von Plan 01
 
-- [ ] `python3 -m pytest tests/ -q` vollständig grün.
-- [ ] Bericht an den User mit Liste der entfernten Funktionen.
+- [x] `python3 -m pytest tests/ -q` vollständig grün.
+- [x] Bericht an den User mit Liste der entfernten Funktionen.
 
 ## Nicht Teil dieses Plans (nur auf ausdrückliche Anweisung des Users)
 

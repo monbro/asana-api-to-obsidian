@@ -1,11 +1,11 @@
 """
-Vault and Asana cleanup operations.
+Vault cleanup operations.
 
 ``VaultCleanup`` consolidates the functionality of the former standalone scripts:
 
   - cleanup_vault_structure.py   (file categorisation + move/delete)
   - vault_cleanup_local.py       (local-only vault reorganisation)
-  - cleanup_clients_project.py   (Asana API: delete/move tasks)
+  - cleanup_clients_project.py   (now only writes a local cleanup proposal)
   - cleanup_client_files.py      (merge extracted items in-place)
   - vault_cleanup_final.py       (interactive status + move/delete)
   - reorganize_clients_by_section.py (group tasks → single client file)
@@ -18,6 +18,9 @@ All destructive methods default to ``dry_run=True``.  Pass ``dry_run=False``
 only when you have reviewed what will be changed.  Every file deletion goes
 through ``safe_delete()`` from ``src.utils.files`` — the only place in the
 codebase allowed to call ``Path.unlink()``.
+
+Asana itself is never changed.  ``write_asana_cleanup_proposal()`` writes a
+local report that the user works through by hand in the Asana web UI.
 """
 
 import logging
@@ -29,7 +32,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from src.api.client import AsanaApiClient
-from src.utils.files import safe_delete, sanitize_filename
+from src.export.state import ExportState
+from src.utils.files import ensure_unique_path, safe_delete, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -98,9 +102,8 @@ class VaultCleanup:
         cleanup.move_files(file_list, destination, dry_run=False)
         cleanup.delete_files(file_list, dry_run=False, backup_dir=Path("./backup"))
 
-    The optional ``api`` parameter is only required for methods that interact
-    with the Asana API (``analyze_clients_api``, ``delete_tasks_from_asana``,
-    ``remove_tasks_from_project``).
+    The optional ``api`` parameter is only required for methods that read from
+    the Asana API (``analyze_clients_api``, ``show_problem_sections_api``).
     """
 
     def __init__(
@@ -639,78 +642,49 @@ class VaultCleanup:
         return result
 
     # ------------------------------------------------------------------
-    # Asana API: destructive
+    # Local report: proposed cleanup in Asana (done by the user, by hand)
     # ------------------------------------------------------------------
 
-    def delete_tasks_from_asana(
-        self,
-        task_ids: List[str],
-        dry_run: bool = True,
-    ) -> int:
-        """Permanently delete tasks from Asana.
+    def write_asana_cleanup_proposal(self, task_ids: List[str], reason: str) -> Path:
+        """Write a local report listing Asana tasks the user may want to tidy up.
 
-        Requires an ``AsanaApiClient``.
+        Nothing is sent to Asana.
 
         Args:
-            task_ids: List of Asana task GIDs to delete.
-            dry_run:  When ``True`` (default), only logs what would happen.
+            task_ids: List of Asana task GIDs.
+            reason:   Why these tasks are proposed for cleanup.
 
         Returns:
-            Number of tasks successfully deleted (0 in dry-run mode).
+            Path of the new report in ``<vault>/_Reports/``.
         """
-        if not self.api:
-            logger.error("No AsanaApiClient provided; cannot delete from Asana.")
-            return 0
-
-        if dry_run:
-            for tid in task_ids:
-                logger.info("[DRY RUN] Would delete Asana task %s.", tid)
-            return 0
-
-        deleted = 0
-        for tid in task_ids:
-            if self.api.delete_task(tid):
-                deleted += 1
-        logger.info("delete_tasks_from_asana: deleted %d/%d tasks.", deleted, len(task_ids))
-        return deleted
-
-    def remove_tasks_from_project(
-        self,
-        task_ids: List[str],
-        project_id: str,
-        dry_run: bool = True,
-    ) -> int:
-        """Remove tasks from an Asana project without deleting them.
-
-        Requires an ``AsanaApiClient``.
-
-        Args:
-            task_ids:   List of task GIDs to remove.
-            project_id: Asana project GID to remove them from.
-            dry_run:    When ``True`` (default), only logs.
-
-        Returns:
-            Number of tasks successfully removed (0 in dry-run mode).
-        """
-        if not self.api:
-            logger.error("No AsanaApiClient provided.")
-            return 0
-
-        if dry_run:
-            for tid in task_ids:
-                logger.info(
-                    "[DRY RUN] Would remove task %s from project %s.", tid, project_id
-                )
-            return 0
-
-        removed = 0
-        for tid in task_ids:
-            if self.api.remove_task_from_project(tid, project_id):
-                removed += 1
-        logger.info(
-            "remove_tasks_from_project: removed %d/%d tasks.", removed, len(task_ids)
+        state = ExportState(self.vault_path)
+        now = datetime.now()
+        reports = self.vault_path / "_Reports"
+        reports.mkdir(parents=True, exist_ok=True)
+        report = ensure_unique_path(
+            reports / f"asana-cleanup-vorschlag-{now:%Y%m%d-%H%M%S}.md"
         )
-        return removed
+
+        lines = [
+            "# Asana-Aufräumvorschlag",
+            "",
+            f"_Erstellt: {now:%Y-%m-%d %H:%M}_",
+            "",
+            "Das Tool ändert nichts in Asana. Bitte prüfe die Tasks und erledige "
+            "das Aufräumen selbst in der Asana-Oberfläche.",
+            "",
+            "| GID | Name | Asana-Link | Grund |",
+            "|---|---|---|---|",
+        ]
+        for tid in task_ids:
+            file_path = state.get_task_path(tid)
+            name = Path(file_path).stem if file_path else "–"
+            cells = (tid, name, f"https://app.asana.com/0/0/{tid}", reason)
+            lines.append("| " + " | ".join(_table_cell(c) for c in cells) + " |")
+
+        report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        logger.info("Wrote Asana cleanup proposal (%d tasks): %s", len(task_ids), report)
+        return report
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -779,6 +753,11 @@ class VaultCleanup:
 # ---------------------------------------------------------------------------
 # Module-level helpers (pure functions; no side-effects)
 # ---------------------------------------------------------------------------
+
+
+def _table_cell(value: str) -> str:
+    """Return *value* safe for use inside a markdown table cell."""
+    return " ".join(value.split()).replace("|", "\\|")
 
 
 def _read_file(path: Path) -> str:

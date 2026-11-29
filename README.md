@@ -71,6 +71,8 @@ project-root/
 3. Klicken Sie auf **Neuen Token generieren**
 4. Kopieren Sie den generierten Token (speichern Sie ihn sicher!)
 
+> **Hinweis:** Der Token hat die vollen Rechte deines Asana-Kontos. Der Schutz vor Änderungen liegt im Code (`ReadOnlySession`).
+
 ### 2. Python Environment einrichten
 
 ```bash
@@ -224,6 +226,7 @@ python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport
 
 ## Sicherheitshinweise
 
+- Das Tool greift auf Asana ausschließlich lesend zu. Schreibende Anfragen werden im Code blockiert (`ReadOnlySession`).
 - Speichern Sie Tokens nicht im Git-Repository
 - Verwenden Sie `.env` (in `.gitignore` enthalten)
 - `VaultCleanup`-Methoden löschen standardmäßig nichts (`dry_run=True`)

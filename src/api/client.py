@@ -1,6 +1,9 @@
 """
 Asana REST API client.
 
+**Read-only:** nothing in here may change data in Asana.  Only ``GET`` and
+``HEAD`` are ever sent, enforced by ``ReadOnlySession``.
+
 Pure HTTP layer: knows nothing about markdown formatting, vault paths, or
 export orchestration.  Every method returns parsed JSON dicts / lists or
 ``None`` / ``[]`` on failure so callers never need to handle exceptions.
@@ -37,6 +40,47 @@ from src.utils.files import ensure_unique_path, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
+ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD"})
+
+# The only host that ever receives the access token
+_ASANA_HOST = "app.asana.com"
+
+
+class AsanaWriteBlockedError(RuntimeError):
+    """Raised when code tries to send anything other than a read request."""
+
+
+def _ensure_read_only(method: str) -> None:
+    if method.upper() not in ALLOWED_HTTP_METHODS:
+        raise AsanaWriteBlockedError(
+            f"HTTP {method.upper()} is blocked: this tool only reads from Asana."
+        )
+
+
+class ReadOnlySession(requests.Session):
+    """A ``requests.Session`` that refuses to send write requests."""
+
+    def request(self, method, url, *args, **kwargs):
+        _ensure_read_only(method)
+        return super().request(method, url, *args, **kwargs)
+
+    def send(self, request, **kwargs):
+        # Covers prepared requests, which never pass through request()
+        _ensure_read_only(request.method)
+        return super().send(request, **kwargs)
+
+    def post(self, url, *args, **kwargs):
+        _ensure_read_only("POST")
+
+    def put(self, url, *args, **kwargs):
+        _ensure_read_only("PUT")
+
+    def patch(self, url, *args, **kwargs):
+        _ensure_read_only("PATCH")
+
+    def delete(self, url, *args, **kwargs):
+        _ensure_read_only("DELETE")
+
 
 class AsanaApiClient:
     """Low-level Asana API client.
@@ -47,7 +91,6 @@ class AsanaApiClient:
     - Pagination (follow next_page.offset tokens)
     - Error handling (log + return None/[] on failure)
     - Attachment downloading (streaming with deduplication)
-    - Destructive API actions (task deletion/removal) for cleanup operations
 
     Not responsible for:
     - Markdown formatting
@@ -61,7 +104,9 @@ class AsanaApiClient:
         Args:
             token: Asana PAT (starts with ``1/``).
         """
-        self._session = requests.Session()
+        self._session = ReadOnlySession()
+        # Attachment files live on third-party storage: no token there
+        self._download_session = ReadOnlySession()
         self._session.headers.update(
             {
                 "Authorization": f"Bearer {token}",
@@ -80,23 +125,25 @@ class AsanaApiClient:
         endpoint: str,
         method: str = "GET",
         params: Optional[Dict[str, Any]] = None,
-        data: Optional[Dict[str, Any]] = None,
         stream: bool = False,
     ) -> Optional[Any]:
         """Make a single API request with rate limiting.
 
         Args:
             endpoint: Path relative to the API base URL (e.g. ``"users/me"``).
-            method:   HTTP method (default ``"GET"``).
+            method:   ``"GET"`` (default) or ``"HEAD"``.
             params:   URL query parameters.
-            data:     JSON request body (for POST/PUT/DELETE).
             stream:   When True the raw ``requests.Response`` is returned so
                       the caller can stream the body.
 
         Returns:
             Parsed JSON dict (or list), the raw ``Response`` object when
             ``stream=True``, or ``None`` on any error.
+
+        Raises:
+            AsanaWriteBlockedError: For any method that is not read-only.
         """
+        _ensure_read_only(method)
         url = f"{ASANA_BASE_URL}/{endpoint}"
         attempts = 0
 
@@ -107,7 +154,6 @@ class AsanaApiClient:
                     method,
                     url,
                     params=params,
-                    json=data,
                     stream=stream,
                     timeout=REQUEST_TIMEOUT_SECONDS,
                 )
@@ -384,12 +430,19 @@ class AsanaApiClient:
 
         return f"attachment_{attachment_id}.bin"
 
+    def _session_for(self, url: str) -> ReadOnlySession:
+        """Return the authenticated session only for HTTPS URLs on Asana."""
+        parsed = urlparse(url)
+        if parsed.scheme == "https" and parsed.hostname == _ASANA_HOST:
+            return self._session
+        return self._download_session
+
     def _download_with_retry(self, url: str) -> Optional[requests.Response]:
         attempts = 0
         while True:
             time.sleep(RATE_LIMIT_DELAY)
             try:
-                response = self._session.get(
+                response = self._session_for(url).get(
                     url,
                     timeout=REQUEST_TIMEOUT_SECONDS,
                     stream=True,
@@ -425,7 +478,7 @@ class AsanaApiClient:
         while True:
             time.sleep(RATE_LIMIT_DELAY)
             try:
-                response = self._session.head(
+                response = self._session_for(url).head(
                     url,
                     timeout=HEAD_REQUEST_TIMEOUT,
                     allow_redirects=True,
@@ -459,38 +512,3 @@ class AsanaApiClient:
             RATE_LIMIT_BACKOFF_MAX,
             RATE_LIMIT_BACKOFF_BASE * (2 ** (attempts - 1)),
         )
-
-    # ------------------------------------------------------------------
-    # Destructive / write endpoints (used by VaultCleanup)
-    # ------------------------------------------------------------------
-
-    def delete_task(self, task_id: str) -> bool:
-        """Permanently delete *task_id* from Asana.
-
-        Returns:
-            ``True`` on success, ``False`` on failure.
-        """
-        result = self._api_request(f"tasks/{task_id}", method="DELETE")
-        # DELETE returns an empty envelope ``{"data": {}}`` on success
-        if result is not None:
-            logger.info("Deleted Asana task %s.", task_id)
-            return True
-        logger.error("Failed to delete Asana task %s.", task_id)
-        return False
-
-    def remove_task_from_project(self, task_id: str, project_id: str) -> bool:
-        """Remove *task_id* from *project_id* without deleting the task.
-
-        Returns:
-            ``True`` on success, ``False`` on failure.
-        """
-        result = self._api_request(
-            f"tasks/{task_id}/removeProject",
-            method="POST",
-            data={"data": {"project": project_id}},
-        )
-        if result is not None:
-            logger.info("Removed task %s from project %s.", task_id, project_id)
-            return True
-        logger.error("Failed to remove task %s from project %s.", task_id, project_id)
-        return False
