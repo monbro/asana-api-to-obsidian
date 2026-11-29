@@ -1,109 +1,75 @@
-# Subtask Format Comparison
+# Aufbau einer Task-Datei
 
-## Old Format (Collapsible HTML)
-```html
-<details>
-<summary>☐ <strong>Design Website Mockup</strong></summary>
+Beispiel mit erfundenen Daten. Das Frontmatter ist gekürzt, ebenso der Block „Raw Asana Data“.
 
-📅 **Due**: 2024-03-15 | 👤 **Assigned to**: John Doe | 📌 **Sub-subtasks**: 3
+````markdown
+---
+asana_gid: '1200000000000100'
+asana_url: https://app.asana.com/0/0/1200000000000100
+type: task
+status: open
+project: Clients
+section: Aktiv
+assignee: Coach
+due: 2026-12-15
+tags:
+- asana
+related: []
+---
+# Onboarding Jane Doe
 
-**Details:**
-- **Created**: 2024-03-01
-- **Modified**: 2024-03-10
-- **Assignee Status**: upcoming
-- **Asana ID**: `123456789`
-- **Link**: [Open in Asana](https://app.asana.com/...)
+⏳ **Pending** • 📅 2026-12-15 • 👤 Coach • 📍 Aktiv
 
-Create initial mockups for the homepage and main sections.
+---
+
+## Notes
+
+Erstes Kennenlernen vorbereiten.
+
+## Metadata
+
+### Dates / People / Organization / Technical Information
+…
 
 <details>
 <summary>Raw Asana Data (JSON)</summary>
-...
+…
 </details>
 
-**Sub-subtasks:**
-  <details>
-  <summary>☐ <strong>Hero Section</strong></summary>
-  ...
-  </details>
+## 📋 Subtasks
 
-</details>
-```
+### ✅ Vertrag senden
 
-**Problems with old format:**
-- Content is hidden until you click to expand
-- Formatting and structure not immediately visible
-- Hard to scan through multiple subtasks
-- Requires interaction to see details
-- Not searchable when collapsed
-
----
-
-## New Format (Readable Markdown)
-
-### ⏳ Design Website Mockup
-
-📅 **Due**: 2024-03-15 | 👤 **Assigned to**: John Doe | 🟢 **Start**: 2024-03-01 | 📊 **Status**: upcoming | 📌 **Sub-subtasks**: 3
-
-> Create initial mockups for the homepage and main sections.
+📌 **Sub-subtasks**: 1
 
 | Field | Value |
 |-------|-------|
-| Created | 2024-03-01 10:30:00 |
-| Modified | 2024-03-10 14:20:00 |
-| Assignee Status | upcoming |
-| Task Type | design |
-| Asana ID | `123456789` |
-| Link | [Open in Asana](https://app.asana.com/...) |
+| Asana ID | `101` |
+| Link | [Open in Asana](https://app.asana.com/0/0/101) |
 
 #### Sub-subtasks
 
-##### ⏳ Hero Section
-
-📅 **Due**: 2024-03-08 | 👤 **Assigned to**: Jane Smith
-
-> Design the hero section with call-to-action button.
+#### ⏳ Vorlage ausfüllen
 
 | Field | Value |
 |-------|-------|
-| Created | 2024-03-01 10:35:00 |
-| Modified | 2024-03-05 09:15:00 |
-| Asana ID | `123456790` |
+| Asana ID | `102` |
 
-##### ✅ Navigation Menu
+## Timeline / Comments
 
-📅 **Due**: 2024-03-07 | 👤 **Assigned to**: Jane Smith
+### 2026-01-01 - Coach
 
-> Create navigation menu design with all main sections.
+Termin ist bestätigt.
 
-| Field | Value |
-|-------|-------|
-| Created | 2024-03-01 10:36:00 |
-| Completed | 2024-03-06 16:45:00 |
-| Completed by | Jane Smith |
-| Asana ID | `123456791` |
+<!-- enhancer:start -->
+<!-- enhancer:end -->
 
----
+## Eigene Notizen
+<!-- user:start -->
+<!-- user:end -->
+````
 
-## Benefits of New Format
-
-✅ **Immediately Visible**: All content is visible without expanding
-✅ **Better Hierarchy**: Clear header levels (###, ####, etc.) show task relationships
-✅ **Scannable**: Easy to scan through all subtasks at once
-✅ **Searchable**: All text is searchable in Obsidian
-✅ **Better Formatting**: Proper markdown tables, blockquotes, and structure
-✅ **Status at a Glance**: Emoji indicators (⏳ pending, ✅ completed) are visible immediately
-✅ **Metadata Organized**: Clean tables make information easy to find
-✅ **Obsidian-Friendly**: Works perfectly with Obsidian's markdown rendering
-✅ **No Interaction Needed**: All information available without clicking
-
-## Key Changes
-
-1. **Headers instead of `<details>`**: Uses `###`, `####` for proper hierarchy
-2. **Visible Status**: Checkboxes (⏳/✅) in headers instead of hidden in collapsed sections
-3. **Blockquotes for Descriptions**: Makes descriptions stand out visually
-4. **Clean Tables**: Metadata in readable markdown tables
-5. **Proper Nesting**: Sub-subtasks use increasing header levels (###, ####, #####)
-6. **No Collapsing**: Everything is visible for maximum usability
-
-The files may be longer now, but they're much more usable and the data is properly accessible!
+- Subtasks sind als lesbares Markdown eingebettet, Ebene für Ebene mit einer Überschriftenstufe mehr.
+- Wie tief eingebettet wird, steuert `--subtask-depth` (Standard 2). Gibt es darunter weitere Unteraufgaben,
+  folgt der Abschnitt „Weitere Unteraufgaben in Asana“ mit Links.
+- Mit `--include-history` folgt nach den Kommentaren ein eingeklappter Block „Verlauf“.

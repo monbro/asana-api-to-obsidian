@@ -14,6 +14,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.api.client import story_kind
+from src.config import SUBTASK_FETCH_DEPTH
 from src.export.frontmatter import build_task_frontmatter, render_frontmatter
 from src.export.zones import ENHANCER_ZONE, USER_ZONE
 from src.utils.files import sanitize_filename
@@ -42,6 +44,8 @@ class MarkdownFormatter:
         is_reference: bool = False,
         subtask_attachments: Optional[Dict[str, List[Dict[str, str]]]] = None,
         frontmatter: bool = True,
+        history: Optional[List[Dict]] = None,
+        subtask_depth: int = SUBTASK_FETCH_DEPTH,
     ) -> str:
         """Format a full task as Obsidian markdown.
 
@@ -97,6 +101,8 @@ class MarkdownFormatter:
             subtask_attachments,
         )
         self._append_stories(lines, stories)
+        self._append_history(lines, history or [])
+        self._append_depth_hint(lines, subtasks, nested_subtasks, subtask_depth)
 
         head = ""
         if frontmatter:
@@ -105,6 +111,49 @@ class MarkdownFormatter:
             )
         body = "\n".join(lines).rstrip("\n")
         return f"{head}{body}\n\n{ENHANCER_ZONE}\n{USER_ZONE}"
+
+    @staticmethod
+    def _append_history(lines: List[str], history: List[Dict]) -> None:
+        if not history:
+            return
+        lines += ["<details>", "<summary>Verlauf</summary>", ""]
+        for story in history:
+            when = (story.get("created_at") or "")[:10]
+            who = (story.get("created_by") or {}).get("name") or "Asana"
+            text = " ".join((story.get("text") or "").split())
+            lines.append(f"- {when} {who}: {text}")
+        lines += ["", "</details>", ""]
+
+    def _append_depth_hint(
+        self,
+        lines: List[str],
+        subtasks: List[Dict],
+        nested: Dict[str, List[Dict]],
+        depth: int,
+    ) -> None:
+        """Link to Asana where subtasks below the fetched depth exist."""
+        level = list(subtasks)
+        for _ in range(depth - 1):
+            level = [c for s in level for c in nested.get(s.get("gid", ""), [])]
+        cut = [s for s in level if s.get("num_subtasks")]
+        if not cut:
+            return
+        lines += ["## Weitere Unteraufgaben in Asana", ""]
+        for sub in cut:
+            url = sub.get("permalink_url") or f"https://app.asana.com/0/0/{sub.get('gid')}"
+            lines.append(f"- [{self.link_text(sub.get('name'))}]({url})")
+        lines.append("")
+
+    @staticmethod
+    def link_text(name: Optional[str]) -> str:
+        """Return *name* usable as the display text of a link."""
+        text = " ".join((name or "Untitled").split())
+        return text.translate(str.maketrans("[]|", "()-"))
+
+    def wikilink(self, path: str, name: Optional[str]) -> str:
+        """Return a wikilink to the vault-relative markdown file *path*."""
+        target = path[:-3] if path.endswith(".md") else path
+        return f"[[{target}|{self.link_text(name)}]]"
 
     @staticmethod
     def _section_name(task: Dict[str, Any]) -> Optional[str]:
@@ -120,6 +169,7 @@ class MarkdownFormatter:
         level: int = 3,
         downloaded_attachments: Optional[List[Dict[str, str]]] = None,
         nested_subtask_attachments: Optional[Dict[str, List[Dict[str, str]]]] = None,
+        subtask_map: Optional[Dict[str, List[Dict]]] = None,
     ) -> List[str]:
         """Format one subtask as readable Markdown with full visibility.
 
@@ -129,6 +179,7 @@ class MarkdownFormatter:
                                           No recursive API call is made here.
             level:                        Header level (3 = ###, 4 = ####, etc.).
             downloaded_attachments:       Downloaded attachment dicts for this subtask.
+            subtask_map:                  Mapping of GID → children, for deeper levels.
             nested_subtask_attachments:   Mapping of GID → attachment dicts for all
                                           subtasks, passed down to child calls.
 
@@ -207,6 +258,7 @@ class MarkdownFormatter:
             nested_subtasks,
             level,
             nested_subtask_attachments,
+            subtask_map,
         )
 
         return lines
@@ -217,6 +269,7 @@ class MarkdownFormatter:
         current_project_name: str,
         primary_project_name: str,
         current_project_gid: str = "",
+        main_path: Optional[str] = None,
     ) -> str:
         """Generate a cross-project reference stub markdown file.
 
@@ -233,8 +286,11 @@ class MarkdownFormatter:
         assignee = (task.get("assignee") or {}).get("name") or "Unassigned"
         due_on = task.get("due_on") or "No due date"
 
-        primary_folder = sanitize_filename(primary_project_name)
-        filename = sanitize_filename(task_name)
+        if main_path:
+            main_link = self.wikilink(main_path, primary_project_name)
+        else:
+            url = task.get("permalink_url") or f"https://app.asana.com/0/0/{task.get('gid')}"
+            main_link = f"[{self.link_text(primary_project_name)} (nur in Asana)]({url})"
 
         data = build_task_frontmatter(
             task, current_project_name, self._section_name(task), kind="reference"
@@ -246,7 +302,7 @@ class MarkdownFormatter:
 # {task_name}
 
 > **This is a reference to a task in another project.**
-> **Main file location:** [[../{primary_folder}/{filename}|{primary_project_name}]]
+> **Main file location:** {main_link}
 
 ## Quick Info
 - **Status**: {'✅ Completed' if completed else '⏳ Pending'}
@@ -263,6 +319,7 @@ class MarkdownFormatter:
         project_name: str,
         tasks: List[Dict[str, Any]],
         sections: List[Dict[str, Any]],
+        paths: Optional[Dict[str, str]] = None,
     ) -> str:
         """Generate INDEX.md content for a project.
 
@@ -273,6 +330,8 @@ class MarkdownFormatter:
             project_name: Display name of the project.
             tasks:        All tasks in the project.
             sections:     Ordered section list from the Asana API.
+            paths:        Task GID → vault-relative file.  Tasks without a file
+                          are listed with a link to Asana.
 
         Returns:
             Markdown string for ``INDEX.md``.
@@ -314,47 +373,128 @@ class MarkdownFormatter:
             if sec_name and section_map.get(sec_name):
                 lines.append(f"## 📑 {sec_name}")
                 lines.append("")
-                for task_name, _ in section_map[sec_name]:
-                    fname = sanitize_filename(task_name)
-                    lines.append(f"- [ ] [[{fname}]]")
+                for task_name, task_id in section_map[sec_name]:
+                    lines.append(self._index_line(task_name, task_id, paths or {}))
                 lines.append("")
 
         if unassigned:
             lines.append("## 📌 Unassigned")
             lines.append("")
-            for task_name, _ in unassigned:
-                fname = sanitize_filename(task_name)
-                lines.append(f"- [ ] [[{fname}]]")
+            for task_name, task_id in unassigned:
+                lines.append(self._index_line(task_name, task_id, paths or {}))
             lines.append("")
 
         return "\n".join(lines).rstrip("\n") + f"\n\n{ENHANCER_ZONE}"
 
-    def format_project_readme(self, project: Dict[str, Any]) -> str:
+    def _index_line(self, name: str, gid: str, paths: Dict[str, str]) -> str:
+        if gid in paths:
+            return f"- [ ] {self.wikilink(paths[gid], name)}"
+        url = f"https://app.asana.com/0/0/{gid}"
+        return f"- [ ] {self.link_text(name)} ([Asana]({url}))"
+
+    def format_project_readme(
+        self, project: Dict[str, Any], status: Optional[Dict[str, Any]] = None
+    ) -> str:
         """Generate README.md content for a project folder.
 
         Args:
             project: Project dict (must have ``"name"``).
+            status:  Latest status update, if any.
 
         Returns:
             Markdown string for ``README.md``.
         """
         name = project.get("name", "Untitled")
-        description = project.get("description", "") or ""
-        created = (project.get("created_at") or "")[:10]
-        modified = (project.get("modified_at") or "")[:10]
-
         data = {
             "asana_gid": str(project.get("gid") or "") or None,
             "type": "project",
             "title": name,
-            "created": created or None,
-            "modified": modified or None,
+            "created": (project.get("created_at") or "")[:10] or None,
+            "modified": (project.get("modified_at") or "")[:10] or None,
         }
         content = f"{render_frontmatter(data)}\n# {name}\n\n"
-        if description:
-            content += f"{description}\n\n"
-        content += "📋 See **INDEX.md** for a complete task overview organized by status.\n\n"
+        owner = (project.get("owner") or {}).get("name")
+        if owner:
+            content += f"**Owner**: {owner}\n\n"
+        if project.get("notes"):
+            content += f"{project['notes']}\n\n"
+        if status:
+            when = (status.get("created_at") or "")[:10]
+            kind = status.get("status_type") or ""
+            content += (
+                f"## Status-Update ({when} {kind})\n\n"
+                f"**{status.get('title') or ''}**\n\n{status.get('text') or ''}\n\n"
+            )
+        content += "📋 See **INDEX.md** for a complete task overview organized by status.\n"
         return content
+
+    def format_export_report(self, summary: Dict[str, Any]) -> str:
+        """Render the run summary as ``Export-Report.md``."""
+        stats = summary.get("stats", {})
+        api = summary.get("api", {})
+        lines = [
+            "# Export-Report",
+            "",
+            f"- **Ergebnis**: {str(summary.get('result', '')).upper()}",
+            f"- **Zeitpunkt**: {summary.get('finished_at', '')}",
+            f"- **Dauer**: {summary.get('duration_seconds', 0)} s",
+            "",
+            "## Zähler",
+            "",
+            "| Zähler | Anzahl |",
+            "|---|---|",
+        ]
+        rows = [
+            ("Neu", stats.get("tasks_new", 0)),
+            ("Aktualisiert", stats.get("tasks_updated", 0)),
+            ("Unverändert", stats.get("tasks_unchanged", 0)),
+            (
+                "Übersprungen",
+                stats.get("tasks_skipped_completed", 0)
+                + stats.get("tasks_skipped_conflict", 0),
+            ),
+            ("Archiviert", len(summary.get("archived", []))),
+            ("Referenzen", stats.get("reference_files", 0)),
+            ("Attachments geladen", stats.get("attachments_downloaded", 0)),
+            ("Attachments wiederverwendet", stats.get("attachments_skipped", 0)),
+            ("API-Requests", api.get("requests", 0)),
+            ("API-Retries", api.get("retries", 0)),
+            ("HTTP 429", api.get("rate_limited", 0)),
+        ]
+        lines += [f"| {label} | {value} |" for label, value in rows]
+
+        def cell(value: Any) -> str:
+            return " ".join(str(value).split()).replace("|", "\\|")
+
+        def link(path: str, name: str) -> str:
+            # "|" must be escaped inside a table cell
+            return self.wikilink(path, name).replace("|", "\\|")
+
+        if summary.get("failures"):
+            lines += ["", "## Fehler", "", "| Task | Projekt | Schritt | Fehler | Asana |", "|---|---|---|---|---|"]
+            for f in summary["failures"]:
+                name = link(f["file"], f["name"]) if f.get("file") else cell(f["name"])
+                url = f"https://app.asana.com/0/0/{f['gid']}"
+                lines.append(
+                    f"| {name} | {cell(f['project'])} | {f['stage']} | {cell(f['error'])} | [öffnen]({url}) |"
+                )
+        if summary.get("conflicts"):
+            lines += ["", "## Konfliktkopien", "", "| Original | Kopie |", "|---|---|"]
+            for c in summary["conflicts"]:
+                lines.append(
+                    f"| {link(c['file'], Path(c['file']).stem)} | {link(c['copy'], Path(c['copy']).stem)} |"
+                )
+        for key, title in (
+            ("archived", "Archiviert"),
+            ("would_archive", "Würde archiviert (--apply-archive)"),
+            ("moved", "Verschoben"),
+        ):
+            if summary.get(key):
+                lines += ["", f"## {title}", ""]
+                for item in summary[key]:
+                    target = f" → `{item['to']}`" if item.get("to") else ""
+                    lines.append(f"- {item['reason']}: `{item['from']}`{target}")
+        return "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------------
     # Private helper methods
@@ -484,6 +624,7 @@ class MarkdownFormatter:
                         level=3,
                         downloaded_attachments=subtask_attachments.get(sub_id, []),
                         nested_subtask_attachments=subtask_attachments,
+                        subtask_map=nested_subtasks,
                     ))
                     lines.append("")
             else:
@@ -577,6 +718,7 @@ class MarkdownFormatter:
         nested_subtasks: List[Dict],
         level: int,
         nested_subtask_attachments: Dict[str, List[Dict[str, str]]],
+        subtask_map: Optional[Dict[str, List[Dict]]] = None,
     ) -> None:
         if nested_subtasks:
             lines.append(f"{header_prefix}# Sub-subtasks")
@@ -585,10 +727,11 @@ class MarkdownFormatter:
                 sub_id = sub.get("gid", "")
                 lines.extend(self.format_subtask_markdown(
                     sub,
-                    [],
+                    (subtask_map or {}).get(sub_id, []),
                     level + 1,
                     downloaded_attachments=nested_subtask_attachments.get(sub_id, []),
                     nested_subtask_attachments=nested_subtask_attachments,
+                    subtask_map=subtask_map,
                 ))
                 lines.append("")
 
@@ -713,21 +856,24 @@ class MarkdownFormatter:
 
     def _format_story(self, story: Dict[str, Any]) -> List[str]:
         """Return lines for a single story (comment or attachment event)."""
-        story_type = story.get("type", "unknown")
+        kind = story_kind(story)
         created_by = (story.get("created_by") or {})
         created_at = story.get("created_at", "")
         date_str = created_at[:10] if created_at else "Unknown"
         author = created_by.get("name", "Unknown") if created_by else "Unknown"
 
         lines: List[str] = []
-        if story_type == "comment":
+        if kind == "comment":
             text = story.get("text", "")
             if text:
                 lines.append(f"### {date_str} - {author}\n")
                 lines.append(f"{text}\n")
-        elif story_type == "attachment_added":
-            att_name = (story.get("attachment") or {}).get("name", "Attachment")
+        elif kind == "attachment_added":
+            att_name = (story.get("attachment") or {}).get("name")
             lines.append(f"### {date_str} - {author}\n")
-            lines.append(f"Added attachment: {att_name}\n")
+            if att_name:
+                lines.append(f"Added attachment: {att_name}\n")
+            else:
+                lines.append(f"{story.get('text') or 'Added an attachment'}\n")
 
         return lines

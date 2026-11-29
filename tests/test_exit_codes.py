@@ -12,7 +12,7 @@ from tests.fakes.fake_asana import FakeAsana
 
 def run_main(monkeypatch, vault: Path) -> int:
     # Tests must never read the real .env file
-    monkeypatch.setattr(asana_obsidian_exporter, "load_dotenv", lambda: None)
+    monkeypatch.setattr("src.cli.load_dotenv", lambda: None)
     monkeypatch.setattr(
         sys, "argv", ["exporter", "--token", "1/fake", "--vault", str(vault)]
     )

@@ -78,6 +78,6 @@ def test_reorganize_client_files_moves_generic_files(tmp_vault: Path) -> None:
     assert (clients / "Notes.md").exists()
 
     index = (sabine_dir / "INDEX.md").read_text(encoding="utf-8")
-    assert "[[Agenda_1|Agenda_1.md]]" in index
-    assert "[[Sessions_1|Sessions_1.md]]" in index
-    assert "[[Workspace_1|Workspace_1.md]]" in index
+    assert "[[Clients/Sabine Hannakampf/Agenda_1|Agenda_1.md]]" in index
+    assert "[[Clients/Sabine Hannakampf/Sessions_1|Sessions_1.md]]" in index
+    assert "[[Clients/Sabine Hannakampf/Workspace_1|Workspace_1.md]]" in index

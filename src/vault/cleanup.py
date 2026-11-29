@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from src.api.client import AsanaApiClient
+from src.config import VaultConfig
 from src.export.state import ExportState
 from src.utils.files import ensure_unique_path, sanitize_filename
 from src.vault.safety import VaultActions
@@ -41,18 +42,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Patterns used across multiple methods
 # ---------------------------------------------------------------------------
-
-# Filenames considered genuine instruction/documentation files (not client items)
-_ANLEITUNG_WHITELIST: frozenset = frozenset(
-    {
-        "Anleitung digitale Zusammenarbeit.md",
-        "Anleitung Onlinekurs Zugang.md",
-        "Business Profiling.md",
-        "Coaching Contract.md",
-        "Onboarding Checkliste.md",
-        "Willkommensinfo Coaching.md",
-    }
-)
 
 # Title-keyword patterns that identify instruction/guide files
 _ANLEITUNG_PATTERNS: Tuple[str, ...] = (
@@ -111,15 +100,18 @@ class VaultCleanup:
         self,
         vault_path: Path,
         api: Optional[AsanaApiClient] = None,
+        config: Optional[VaultConfig] = None,
     ) -> None:
         self.vault_path = vault_path
         self.api = api
+        self.config = config or VaultConfig()
+        self.client_project = self.config.client_projects[0]
 
     # ------------------------------------------------------------------
     # READ-ONLY: structure analysis
     # ------------------------------------------------------------------
 
-    def analyze_project_structure(self, project_name: str = "Clients") -> Dict:
+    def analyze_project_structure(self, project_name: Optional[str] = None) -> Dict:
         """Return a dict describing the folder structure of *project_name*.
 
         Args:
@@ -129,6 +121,7 @@ class VaultCleanup:
             Dict with keys ``total``, ``by_section``, ``no_section``,
             ``archived``.
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
         if not folder.exists():
             logger.warning("Project folder not found: %s", folder)
@@ -173,7 +166,7 @@ class VaultCleanup:
         return result
 
     def find_files_by_pattern(
-        self, project_name: str, glob_pattern: str = "*.md"
+        self, project_name: Optional[str] = None, glob_pattern: str = "*.md"
     ) -> List[Path]:
         """Return all files in *project_name* matching *glob_pattern*.
 
@@ -184,6 +177,7 @@ class VaultCleanup:
         Returns:
             Sorted list of matching ``Path`` objects.
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
         if not folder.exists():
             logger.warning("Folder not found: %s", folder)
@@ -220,7 +214,7 @@ class VaultCleanup:
 
         misplaced: List[Path] = []
         for md_file in folder.glob("*.md"):
-            if md_file.name in _ANLEITUNG_WHITELIST:
+            if md_file.name in self.config.guide_whitelist:
                 continue
             name_lower = md_file.name.lower()
             if any(pat in name_lower for pat in _SESSION_PATTERNS):
@@ -234,7 +228,7 @@ class VaultCleanup:
         )
         return misplaced
 
-    def identify_anleitungen(self, project_name: str = "Clients") -> List[Path]:
+    def identify_anleitungen(self, project_name: Optional[str] = None) -> List[Path]:
         """Return files in *project_name* that look like instructions/guides.
 
         Args:
@@ -243,6 +237,7 @@ class VaultCleanup:
         Returns:
             List of ``Path`` objects for instruction files.
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
         result: List[Path] = []
         for md_file in folder.glob("*.md"):
@@ -255,7 +250,7 @@ class VaultCleanup:
         logger.info("identify_anleitungen(%s) → %d files.", project_name, len(result))
         return result
 
-    def identify_archived_files(self, project_name: str = "Clients") -> List[Path]:
+    def identify_archived_files(self, project_name: Optional[str] = None) -> List[Path]:
         """Return files in *project_name* that are marked as archived.
 
         Args:
@@ -264,6 +259,7 @@ class VaultCleanup:
         Returns:
             List of ``Path`` objects for archived files.
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
         result: List[Path] = []
         for md_file in folder.glob("*.md"):
@@ -275,7 +271,7 @@ class VaultCleanup:
         logger.info("identify_archived_files(%s) → %d files.", project_name, len(result))
         return result
 
-    def show_sections(self, project_name: str = "Clients") -> Dict[str, List[str]]:
+    def show_sections(self, project_name: Optional[str] = None) -> Dict[str, List[str]]:
         """Return a mapping of section name → list of file titles.
 
         Args:
@@ -284,6 +280,7 @@ class VaultCleanup:
         Returns:
             Dict mapping section names to lists of task titles.
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
         sections: Dict[str, List[str]] = defaultdict(list)
         for md_file in sorted(folder.glob("*.md")):
@@ -304,7 +301,7 @@ class VaultCleanup:
 
     def list_all_files(
         self,
-        project_name: str = "Clients",
+        project_name: Optional[str] = None,
         extension: str = ".md",
     ) -> List[Path]:
         """Return all files with *extension* inside *project_name*.
@@ -316,6 +313,7 @@ class VaultCleanup:
         Returns:
             Sorted list of matching ``Path`` objects.
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
         files = sorted(f for f in folder.iterdir() if f.suffix == extension)
         logger.info("list_all_files(%s) → %d files.", project_name, len(files))
@@ -398,7 +396,7 @@ class VaultCleanup:
 
     def reorganize_by_section(
         self,
-        project_name: str = "Clients",
+        project_name: Optional[str] = None,
         dry_run: bool = True,
     ) -> int:
         """Group individual task files by their Section field into merged files.
@@ -414,6 +412,7 @@ class VaultCleanup:
         Returns:
             Number of merged output files created (0 in dry-run mode).
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
 
         # Group files by section
@@ -464,7 +463,7 @@ class VaultCleanup:
 
     def restructure_client_files(
         self,
-        project_name: str = "Clients",
+        project_name: Optional[str] = None,
         dry_run: bool = True,
     ) -> int:
         """Parse and re-categorise ``## Item`` blocks inside merged client files.
@@ -482,6 +481,7 @@ class VaultCleanup:
         Returns:
             Number of files restructured (0 in dry-run mode).
         """
+        project_name = project_name or self.client_project
         folder = self.vault_path / project_name
         processed = 0
         actions = VaultActions(self.vault_path)
@@ -533,7 +533,7 @@ class VaultCleanup:
 
         projects = self.api.get_projects()
         clients_project = next(
-            (p for p in projects if p.get("name") == "Clients"), None
+            (p for p in projects if p.get("name") == self.client_project), None
         )
         if not clients_project:
             logger.warning("Could not find 'Clients' project in Asana.")
@@ -601,7 +601,7 @@ class VaultCleanup:
 
         projects = self.api.get_projects()
         clients_project = next(
-            (p for p in projects if p.get("name") == "Clients"), None
+            (p for p in projects if p.get("name") == self.client_project), None
         )
         if not clients_project:
             return {}
@@ -683,8 +683,8 @@ class VaultCleanup:
         for f in files:
             if f.name in ("INDEX.md", "README.md"):
                 continue
-            stem = f.stem
-            lines.append(f"- [[{stem}]]")
+            target = f.relative_to(self.vault_path).with_suffix("").as_posix()
+            lines.append(f"- [[{target}|{f.stem}]]")
         lines.append(f"\n_Last updated: {datetime.now().strftime('%Y-%m-%d')}_")
         actions.overwrite(folder / "INDEX.md", "\n".join(lines))
         logger.debug("Created INDEX.md for %s.", folder.name)

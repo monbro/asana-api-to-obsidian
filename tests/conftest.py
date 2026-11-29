@@ -1,6 +1,7 @@
 """Shared pytest fixtures for the Asana-to-Obsidian test suite."""
 
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Generator
@@ -161,3 +162,21 @@ def make_exporter(tmp_path: Path, fake: FakeAsana, **settings: Any) -> AsanaExpo
     settings.setdefault("vault_path", tmp_path / "vault")
     settings["vault_path"].mkdir(parents=True, exist_ok=True)
     return AsanaExporter(ExporterSettings(token="1/fake", **settings))
+
+
+_WIKILINK = re.compile(r"!?\[\[([^\]|\n]+?)(?:\\?\|[^\]\n]*)?\]\]")
+_CODE_BLOCK = re.compile(r"^```.*?^```", re.MULTILINE | re.DOTALL)
+
+
+def assert_no_dead_links(vault: Path) -> None:
+    """Every ``[[...]]`` and ``![[...]]`` must point to a file in the vault."""
+    dead = []
+    for path in vault.rglob("*.md"):
+        if "_Backups" in path.parts:
+            continue
+        text = _CODE_BLOCK.sub("", path.read_text(encoding="utf-8"))
+        for target in _WIKILINK.findall(text):
+            candidate = vault / target
+            if not (candidate.is_file() or (vault / f"{target}.md").is_file()):
+                dead.append(f"{path.relative_to(vault)}: {target}")
+    assert not dead, "\n".join(dead)

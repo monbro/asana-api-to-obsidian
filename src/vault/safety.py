@@ -42,6 +42,17 @@ class VaultActions:
         shutil.copy2(path, target)
         return target
 
+    def move_folder(self, source: Path, target: Path) -> Path:
+        """Move the folder *source* to *target* (suffixed if taken)."""
+        for path in source.rglob("*"):
+            if path.is_file():
+                self.backup(path)
+        target = ensure_unique_path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        self.log("verschoben", source, target)
+        return target
+
     def move(self, source: Path, destination: Path) -> Path:
         """Move *source* into the folder *destination* without overwriting."""
         self.backup(source)

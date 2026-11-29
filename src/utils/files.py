@@ -21,24 +21,32 @@ logger = logging.getLogger(__name__)
 
 
 def sanitize_filename(name: str, max_length: int = FILENAME_MAX_LENGTH) -> str:
-    """Return *name* safe for use as a filename on all major operating systems.
+    """Return *name* safe for use as a filename and inside a wikilink.
 
     - Replaces every character in ``FILENAME_INVALID_CHARS`` with ``_``.
+    - Turns line breaks and other control characters into spaces.
     - Strips leading/trailing spaces and dots.
-    - Truncates to *max_length* characters.
+    - Truncates to *max_length* UTF-8 bytes, keeping a short extension.
     - Preserves Unicode characters (e.g. German Umlauts ä ö ü ß).
 
     Args:
         name:       Raw string to sanitize.
-        max_length: Maximum allowed length (default: FILENAME_MAX_LENGTH).
+        max_length: Maximum length in bytes (default: FILENAME_MAX_LENGTH).
 
     Returns:
-        Sanitized filename string (without path separators or directory part).
+        Sanitized filename string (may be empty).
     """
     for char in FILENAME_INVALID_CHARS:
         name = name.replace(char, "_")
-    name = name.strip(". ")
-    return name[:max_length]
+    name = "".join(c if c.isprintable() else " " for c in name).strip(". ")
+    if len(name.encode("utf-8")) <= max_length:
+        return name
+    suffix = Path(name).suffix
+    if len(suffix.encode("utf-8")) > 10:
+        suffix = ""
+    stem = name[: len(name) - len(suffix)].encode("utf-8")
+    stem = stem[: max_length - len(suffix.encode("utf-8"))]
+    return stem.decode("utf-8", errors="ignore").rstrip(". ") + suffix
 
 
 def get_file_hash(file_path: Path) -> str:

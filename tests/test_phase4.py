@@ -240,7 +240,7 @@ def test_stale_lock_is_taken_over(tmp_vault: Path, monkeypatch, caplog) -> None:
 
 
 def run_main(monkeypatch, vault: Path):
-    monkeypatch.setattr(asana_obsidian_exporter, "load_dotenv", lambda: None)
+    monkeypatch.setattr("src.cli.load_dotenv", lambda: None)
     monkeypatch.setattr(sys, "argv", ["x", "--token", "1/fake", "--vault", str(vault)])
     with pytest.raises(SystemExit) as exit_info:
         asana_obsidian_exporter.main()

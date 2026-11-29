@@ -1,0 +1,19 @@
+# Beispiel für <vault>/.asana2obsidian.toml (alle Werte sind die Standardwerte).
+
+# Namen der Projektordner im Vault. Wo genau ein Ordner gebraucht wird, zählt der erste Eintrag.
+[projects]
+active = ["_ Next", "_ Inbox (Business)", "_ Scheduled"]
+clients = ["Clients"]
+client_resources = ["= Resources 4 Clients"]
+methods = ["Methoden Koffer", "Systemische Methoden", "@ Thought Tank Business", "@ Thought Tank"]
+learning = ["= How to coach _ Read _ Research", "ICA Ausbildung", "@ Read _ Watch Coaching"]
+resources = ["= Resources 4 Me"]
+
+# Ab welcher Ähnlichkeit (0–1) und wie viele verwandte Einträge verlinkt werden.
+[enhancer]
+related_min_similarity = 0.15
+related_max_items = 5
+
+# Dateien, die VaultCleanup immer als echte Anleitungen behandelt.
+[cleanup]
+guide_whitelist = ["Anleitung digitale Zusammenarbeit.md", "Anleitung Onlinekurs Zugang.md", "Business Profiling.md", "Coaching Contract.md", "Onboarding Checkliste.md", "Willkommensinfo Coaching.md"]

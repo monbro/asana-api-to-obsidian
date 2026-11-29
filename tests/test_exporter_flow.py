@@ -36,6 +36,7 @@ def task_files(vault: Path) -> list:
         p.relative_to(vault).as_posix()
         for p in vault.rglob("*.md")
         if p.name not in ("INDEX.md", "README.md")
+        and not p.relative_to(vault).parts[0] == "_Reports"
     )
 
 
@@ -177,8 +178,10 @@ def test_401_aborts_run(tmp_path: Path, fake: FakeAsana) -> None:
     exporter = make_exporter(tmp_path, fake, max_workers=1)
 
     assert exporter.export_workspace() is ExportResult.FATAL
-    # No retries and no second project after an authentication failure
-    assert "projects/p2/tasks" not in fake.endpoints()
+    # No retries and no further work after an authentication failure
+    assert exporter.api.stats["retries"] == 0
+    assert not [e for e in fake.endpoints() if e.endswith("/stories")]
+    assert task_files(exporter.vault_path) == []
 
 
 def test_403_from_file_storage_does_not_abort_run(
@@ -413,17 +416,8 @@ def test_no_frontmatter_option(tmp_path: Path, fake: FakeAsana) -> None:
 
 @pytest.mark.parametrize("with_frontmatter", [True, False])
 def test_enhance_then_export_keeps_zones(
-    tmp_path: Path, fake: FakeAsana, monkeypatch, with_frontmatter: bool
+    tmp_path: Path, fake: FakeAsana, with_frontmatter: bool
 ) -> None:
-    # Similarity scoring is improved in plan 03/N7; here only the writing counts
-    monkeypatch.setattr(
-        VaultEnhancer,
-        "_find_related_items",
-        lambda self, task, min_similarity: [
-            t for t in self.tasks
-            if t["title"].startswith("Coaching") and t["path"] != task["path"]
-        ],
-    )
     related_tasks(fake)
     settings = {"conflict_policy": "copy", "frontmatter": with_frontmatter}
     vault = export(tmp_path, fake, **settings).vault_path

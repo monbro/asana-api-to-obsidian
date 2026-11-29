@@ -58,11 +58,12 @@ def test_finalize_export_logs_completion_duration(
     settings = ExporterSettings(token="test", vault_path=tmp_path)
     exporter = AsanaExporter(settings)
     exporter._run_started_at = datetime.now(timezone.utc) - timedelta(seconds=75)
+    exporter.run_log.stats["projects_exported"] = 2
 
-    monkeypatch.setattr(exporter, "_write_summary_json", lambda result: None)
+    monkeypatch.setattr(exporter, "_write_summary_files", lambda summary: None)
     monkeypatch.setattr(exporter, "_log_diff_report", lambda: None)
 
     with caplog.at_level("INFO"):
-        exporter._finalize_export(2, ExportResult.OK)
+        exporter._finalize_export(ExportResult.OK)
 
-    assert "Export complete! Exported 2 projects in" in caplog.text
+    assert "Export complete! Exported 2 projects in 1m 15s" in caplog.text

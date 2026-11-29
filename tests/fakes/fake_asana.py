@@ -40,6 +40,8 @@ class FakeAsana:
         self.tasks: Dict[str, Dict] = {}
         self.stories: Dict[str, List[Dict]] = {}
         self.attachments: Dict[str, Dict] = {}
+        self.status_updates: Dict[str, List[Dict]] = {}
+        self.my_tasks: List[str] = []
         self.requests: List[Tuple[str, str]] = []
         self.sent_headers: List[Dict[str, str]] = []
         self._rules: List[Dict[str, Any]] = []
@@ -66,6 +68,10 @@ class FakeAsana:
         self.projects[gid] = {"gid": gid, "name": name, "members": []}
         self.sections.setdefault(gid, [])
         return self.projects[gid]
+
+    def delete_task_remotely(self, gid: str) -> None:
+        """Simulate that the user deleted a task in Asana."""
+        self.tasks.pop(gid)
 
     def add_section(self, project_gid: str, gid: str, name: str) -> None:
         self.sections[project_gid].append({"gid": gid, "name": name})
@@ -233,7 +239,20 @@ class FakeAsana:
         if endpoint == "users/me":
             return 200, {"data": {"gid": "me", "name": "Tester", "workspaces": self.workspaces}}
         if endpoint == "projects":
-            return 200, self._page(list(self.projects.values()), query)
+            archived = query.get("archived") == "true"
+            projects = [
+                p for p in self.projects.values()
+                if bool(p.get("archived")) == archived
+                and p.get("workspace", "ws1") == query.get("workspace", "ws1")
+            ]
+            return 200, self._page(projects, query)
+        if endpoint == "status_updates":
+            return 200, self._page(self.status_updates.get(query["parent"], []), query)
+        if endpoint == "users/me/user_task_list":
+            return 200, {"data": {"gid": "utl1"}}
+        if endpoint == "user_task_lists/utl1/tasks":
+            tasks = [self._public(self.tasks[g]) for g in self.my_tasks if g in self.tasks]
+            return 200, self._page(tasks, query)
         if parts[0] == "projects" and len(parts) == 3:
             gid = parts[1]
             if gid not in self.projects:
@@ -254,6 +273,11 @@ class FakeAsana:
                 return 200, self._page(subs, query)
             if parts[2] == "stories":
                 return 200, self._page(self.stories.get(gid, []), query)
+        if endpoint == "attachments":
+            task = self.tasks.get(query.get("parent", ""))
+            if task is None:
+                return not_found
+            return 200, self._page(task["attachments"], query)
         if parts[0] == "attachments" and len(parts) == 2 and parts[1] in self.attachments:
             att = self.attachments[parts[1]]
             return 200, {
@@ -269,14 +293,14 @@ class FakeAsana:
     def _public(self, task: Dict) -> Dict:
         """Shape a stored task the way the real API returns it."""
         parent = task["parent"]
+        # Like the real API, a task has no "attachments" field
         return {
-            **task,
+            **{k: v for k, v in task.items() if k != "attachments"},
             "parent": {"gid": parent, "name": self.tasks[parent]["name"]} if parent else None,
             "projects": [
                 {"gid": p, "name": self.projects[p]["name"]} for p in task["projects"]
             ],
             "num_subtasks": sum(1 for t in self.tasks.values() if t["parent"] == task["gid"]),
-            "num_attachments": len(task["attachments"]),
         }
 
     @staticmethod

@@ -19,7 +19,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import STATE_FILENAME
 
@@ -31,6 +31,8 @@ _DEFAULT_STATE: Dict[str, Any] = {
     "downloaded_attachments": {},
     "reference_files": {},
     "conflicts": [],
+    "project_folders": {},
+    "workspace_id": None,
     "last_run": None,
     "last_sync": None,
 }
@@ -169,6 +171,7 @@ class ExportState:
         file_path: str,
         asana_modified_at: Optional[str] = None,
         content_hash: Optional[str] = None,
+        project_gid: Optional[str] = None,
     ) -> None:
         """Record that *task_id* was exported to *file_path*."""
         with self._lock:
@@ -180,6 +183,12 @@ class ExportState:
                 record["asana_modified_at"] = asana_modified_at
             if content_hash:
                 record["content_hash"] = content_hash
+            if project_gid:
+                record["project_gid"] = project_gid
+            # Rewriting an archived file does not bring it back
+            previous = self._data["exported_tasks"].get(task_id) or {}
+            if previous.get("archived"):
+                record["archived"] = previous["archived"]
             self._data["exported_tasks"][task_id] = record
 
     def set_task_path(self, task_id: str, file_path: str) -> None:
@@ -191,6 +200,56 @@ class ExportState:
         """Return the GIDs of all exported tasks."""
         with self._lock:
             return list(self._data["exported_tasks"])
+
+    def update_task(self, task_id: str, **fields: Any) -> None:
+        """Change fields of an existing record; ``None`` removes a field."""
+        with self._lock:
+            record = self._data["exported_tasks"].setdefault(task_id, {})
+            for key, value in fields.items():
+                if value is None:
+                    record.pop(key, None)
+                else:
+                    record[key] = value
+
+    # ------------------------------------------------------------------
+    # Projects and workspace
+    # ------------------------------------------------------------------
+
+    def project_folders(self) -> Dict[str, str]:
+        """Return ``{project_gid: vault-relative folder}``."""
+        with self._lock:
+            return dict(self._data["project_folders"])
+
+    def set_project_folder(self, project_id: str, folder: str) -> None:
+        with self._lock:
+            self._data["project_folders"][project_id] = folder
+
+    @property
+    def workspace_id(self) -> Optional[str]:
+        with self._lock:
+            return self._data["workspace_id"]
+
+    @workspace_id.setter
+    def workspace_id(self, value: str) -> None:
+        with self._lock:
+            self._data["workspace_id"] = value
+
+    def relocate(self, old_folder: str, new_folder: str) -> None:
+        """Adjust stored paths after a whole folder was moved."""
+        prefix = f"{old_folder}/"
+
+        def moved(path: str) -> str:
+            if path.startswith(prefix):
+                return f"{new_folder}/{path[len(prefix):]}"
+            return path
+
+        with self._lock:
+            attachments = self._data["downloaded_attachments"]
+            for key, path in attachments.items():
+                attachments[key] = moved(path)
+            for record in self._data["exported_tasks"].values():
+                if "file" in record:
+                    record["file"] = moved(record["file"])
 
     # ------------------------------------------------------------------
     # Conflict copies
@@ -211,6 +270,18 @@ class ExportState:
     def get_reference_path(self, task_id: str, project_id: str) -> Optional[str]:
         with self._lock:
             return self._data["reference_files"].get(f"{task_id}:{project_id}")
+
+    def references(self) -> List[Tuple[str, str, str]]:
+        """Return ``(task_gid, project_gid, path)`` of all reference files."""
+        with self._lock:
+            return [
+                (*key.split(":", 1), path)
+                for key, path in self._data["reference_files"].items()
+            ]
+
+    def remove_reference(self, task_id: str, project_id: str) -> None:
+        with self._lock:
+            self._data["reference_files"].pop(f"{task_id}:{project_id}", None)
 
     def set_reference_path(self, task_id: str, project_id: str, path: str) -> None:
         with self._lock:

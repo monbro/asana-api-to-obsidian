@@ -1,31 +1,70 @@
 """
-Vault enhancement: smart tagging, knowledge base, client hub, search tools.
+Vault enhancement: smart tagging, related notes, hubs and search tools.
 
-``VaultEnhancer`` merges the functionality of the former ``enhance_vault.py``
-(categories 1-3) and ``enhance_vault_advanced.py`` (categories 5B, 6A, 6B)
-into one class.
-
-The duplicated ``scan_vault()`` / ``_parse_task()`` logic from both old scripts
-is replaced by a single ``VaultScanner`` instance via composition.
+The enhancer only writes to the enhancer zone, the ``tags``/``related``
+frontmatter fields and its own files.  Running it twice gives the same result.
+Templates that are meant to be filled in are created once and then left alone.
 """
 
+import difflib
 import logging
 import random
 import re
-from difflib import SequenceMatcher
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from src.config import SKIP_FILENAMES, VaultConfig
+from src.export.formatter import MarkdownFormatter
 from src.export.frontmatter import parse_frontmatter, render_frontmatter
-from src.export.zones import set_zone, strip_zones
+from src.export.zones import extract_zones, set_zone
+from src.utils.files import sanitize_filename
 from src.vault.safety import VaultActions
 from src.vault.scanner import VaultScanner
-from src.utils.files import sanitize_filename
 
 logger = logging.getLogger(__name__)
 
+CLIENT_CATEGORIES = [
+    "client_file_reorganization",
+    "client_hub",
+    "client_outcomes",
+    "client_templates",
+]
+
+# Run by run_all(), in this order
+_STANDARD_CATEGORIES = {
+    "smart_tagging": "implement_smart_tagging",
+    "relationship_graph": "implement_relationship_graph",
+    "project_navigation": "improve_project_navigation",
+    "zettelkasten": "implement_zettelkasten",
+    "coaching_methods": "create_coaching_methods_book",
+    "client_hub": "create_client_hub",
+    "client_outcomes": "implement_client_outcomes",
+    "client_templates": "create_client_templates",
+    "personal_dashboard": "create_personal_dashboard",
+    "search_discovery": "create_search_discovery_tools",
+}
+
+ALL_CATEGORIES = [*_STANDARD_CATEGORIES, "client_file_reorganization"]
+
+_DIFF_LINES = 20
+
+_STOPWORDS = frozenset("""
+about after again also been before being between could does doing down during each
+from further have having here into just more most other over same should some such
+than that their them then there these they this those through under until very what
+when where which while will with would your
+aber alle allem allen aller alles also andere anderen auch auf beim bereits bis bist
+dabei damit danach dann dass dein deine denn dem den der des dich diese diesem diesen
+dieser dieses doch dort durch eine einem einen einer eines etwas euch euer für gegen
+haben hatte hier hinter ihre ihrem ihren ihrer immer jede jedem jeden jeder jetzt kann
+kein keine können machen mehr mein meine mich muss nach nicht nichts noch oder ohne
+schon sehr sein seine sich sind soll sollte sonst über unser unter viel vom von vor
+während waren warum weil weiter welche wenn werde werden wieder wird wollen wurde zwischen
+zum zur
+""".split())
 
 _GENERIC_CLIENT_FILE_RE = re.compile(
     r"^(Agenda(?:_\d+)?|Current Agenda(?:_\d+)?|Session(?:s)?(?: Notes| Archive)?(?:_\d+)?|"
@@ -51,95 +90,316 @@ _NON_NAME_TOKENS = {
 }
 
 
+def jaccard(a: Set[str], b: Set[str]) -> float:
+    union = a | b
+    return len(a & b) / len(union) if union else 0.0
+
+
+def keywords(text: str) -> Set[str]:
+    """Lower-case words of at least four letters without stopwords."""
+    words = re.findall(r"\b\w+\b", text.lower())
+    return {w for w in words if len(w) >= 4 and w not in _STOPWORDS}
+
+
 class VaultEnhancer:
     """Apply post-export enhancements to an Obsidian vault.
 
     Usage::
 
-        enhancer = VaultEnhancer(Path("./obsidian-asana-import"))
-        enhancer.load()                          # scan vault once
-        enhancer.implement_smart_tagging()       # category 1A
-        enhancer.implement_relationship_graph()  # category 1B
-        ...
-        enhancer.run_all()                       # run everything
+        enhancer = VaultEnhancer(Path("./vault"), dry_run=True)
+        enhancer.run_all()  # with dry_run: only prints diffs
     """
 
-    def __init__(self, vault_path: Path) -> None:
+    def __init__(
+        self,
+        vault_path: Path,
+        config: Optional[VaultConfig] = None,
+        dry_run: bool = False,
+    ) -> None:
         self.vault_path = vault_path
-        self.scanner = VaultScanner(vault_path)
+        self.config = config or VaultConfig()
+        self.dry_run = dry_run
+        self.scanner = VaultScanner(vault_path, self.config)
+        self.formatter = MarkdownFormatter()
         self.tasks: List[Dict] = []
         self.projects: Dict[str, List[Dict]] = {}
         self.clients: List[Dict] = []
+        self._pending: Dict[Path, str] = {}  # dry run: content not written
 
     def load(self) -> None:
         """Scan the vault and populate ``tasks``, ``projects``, and ``clients``."""
         logger.info("Scanning vault at %s …", self.vault_path)
         self.projects = self.scanner.scan_vault_by_project()
         self.tasks = [t for tasks in self.projects.values() for t in tasks]
-        self.clients = [t for t in self.tasks if t["project"] == "Clients"]
+        self.clients = [
+            t for t in self._own_tasks() if t["project"] in self.config.client_projects
+        ]
         logger.info(
             "Found %d tasks across %d projects.", len(self.tasks), len(self.projects)
         )
+
+    def run_all(self) -> None:
+        """Run all enhancement categories (no file moves)."""
+        if not self.tasks:
+            self.load()
+        logger.info("VAULT ENHANCEMENT — ALL CATEGORIES")
+        for method in _STANDARD_CATEGORIES.values():
+            getattr(self, method)()
+        self.show_pending_changes()
+        logger.info("Enhancement complete.")
+
+    def run_category(self, name: str, apply_moves: bool = False) -> None:
+        """Run one category by its command line name."""
+        if name == "client_file_reorganization":
+            self.reorganize_client_files(dry_run=self.dry_run or not apply_moves)
+        else:
+            getattr(self, _STANDARD_CATEGORIES[name])()
+        self.show_pending_changes()
+
+    # ------------------------------------------------------------------
+    # File access (dry-run aware)
+    # ------------------------------------------------------------------
+
+    def _read(self, path: Path) -> str:
+        if path in self._pending:
+            return self._pending[path]
+        return path.read_text(encoding="utf-8")
+
+    def _exists(self, path: Path) -> bool:
+        return path in self._pending or path.is_file()
+
+    def _write(self, path: Path, content: str) -> bool:
+        """Write if the content differs; returns whether it did."""
+        if self._exists(path) and self._read(path) == content:
+            return False
+        if self.dry_run:
+            self._pending[path] = content
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        return True
+
+    def _write_hub(self, path: Path, body: str) -> None:
+        """Write a generated file; ``enhanced_at`` changes only with the content."""
+        if self._exists(path):
+            _, old_body = parse_frontmatter(self._read(path))
+            if old_body == body:
+                return
+        head = render_frontmatter({"type": "hub", "enhanced_at": date.today()})
+        self._write(path, head + body)
+
+    def _create_once(self, path: Path, body: str) -> None:
+        """Create a file the user is meant to edit; never overwrite it."""
+        if not self._exists(path):
+            self._write(path, render_frontmatter({"type": "hub"}) + body)
+
+    def show_pending_changes(self) -> None:
+        """Dry run: print a shortened diff for every file that would change."""
+        for path, new in sorted(self._pending.items()):
+            old = path.read_text(encoding="utf-8") if path.is_file() else ""
+            name = path.relative_to(self.vault_path).as_posix()
+            diff = list(
+                difflib.unified_diff(
+                    old.splitlines(), new.splitlines(), name, name, lineterm=""
+                )
+            )
+            print("\n".join(diff[:_DIFF_LINES]))
+            if len(diff) > _DIFF_LINES:
+                print(f"… ({len(diff) - _DIFF_LINES} more lines)")
+        self._pending.clear()
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _own_tasks(self) -> List[Dict]:
+        """Tasks without cross-project reference stubs."""
+        return [t for t in self.tasks if t["type"] != "reference"]
+
+    def _relative(self, path: Path) -> str:
+        return path.relative_to(self.vault_path).as_posix()
+
+    def _link(self, task: Dict, name: Optional[str] = None) -> str:
+        return self.formatter.wikilink(
+            self._relative(task["path"]), name or task["title"]
+        )
+
+    def _tasks_in(self, projects) -> List[Dict]:
+        return sorted(
+            (t for t in self._own_tasks() if t["project"] in projects),
+            key=lambda t: (t["title"], str(t["path"])),
+        )
+
+    def _project_folder(self, projects) -> Optional[Path]:
+        """Folder of the first configured project, if it exists."""
+        folder = self.vault_path / sanitize_filename(projects[0])
+        return folder if folder.is_dir() else None
 
     # ------------------------------------------------------------------
     # CATEGORY 1: OBSIDIAN INTEGRATION
     # ------------------------------------------------------------------
 
     def implement_smart_tagging(self) -> None:
-        """1A: Add smart tags to all task files."""
+        """1A: Add tags to the frontmatter of all task files."""
         logger.info("CATEGORY 1A: Smart Tagging")
         updated = 0
         for task in self.tasks:
-            if task.get("tags"):
-                new_content = self._add_tags_to_file(task["path"], task["tags"])
-                if new_content != task["content"]:
-                    task["path"].write_text(new_content, encoding="utf-8")
-                    updated += 1
+            if task["tags"]:
+                content = self._add_tags(task["path"], task["tags"])
+                updated += self._write(task["path"], content)
         logger.info("Updated %d tasks with smart tags.", updated)
 
+    def _add_tags(self, path: Path, tags: List[str]) -> str:
+        """Return the file content with *tags* added to the frontmatter."""
+        content = self._read(path)
+        data, body = parse_frontmatter(content)
+        if not data and content.startswith("---\n"):
+            logger.warning("Unreadable frontmatter, not tagging %s.", path)
+            return content
+        current = data.get("tags") or []
+        if isinstance(current, str):
+            current = [current]
+        new = sorted({t.lstrip("#") for t in tags} - set(current))
+        if not new:
+            return content
+        data["tags"] = current + new
+        return render_frontmatter(data) + body
+
     def implement_relationship_graph(self) -> None:
-        """1B: Create relationship links between related items."""
+        """1B: Link related items (recomputed on every run)."""
         logger.info("CATEGORY 1B: Relationship Graph")
-        links = 0
-        for task in self.tasks:
-            related = self._find_related_items(task, min_similarity=0.3)
-            if related:
-                links += self._add_relationship_links(task["path"], related)
-        logger.info("Created %d relationship links.", links)
+        own = self._own_tasks()
+        words = {t["path"]: keywords(f"{t['title']} {t['text']}") for t in own}
+        changed = 0
+        for task in own:
+            changed += self._write_related(task, self._find_related_items(task, words))
+        logger.info("Updated related items in %d files.", changed)
+
+    def _find_related_items(
+        self, task: Dict, words: Dict[Path, Set[str]]
+    ) -> List[Dict]:
+        """Return the most similar tasks by Jaccard index of title and description."""
+        mine = words[task["path"]]
+        scored = []
+        for other in self._own_tasks():
+            if other["path"] == task["path"]:
+                continue
+            score = jaccard(mine, words[other["path"]])
+            if score >= self.config.related_min_similarity:
+                scored.append((-score, other["title"], str(other["path"]), other))
+        return [item[-1] for item in sorted(scored)[: self.config.related_max_items]]
+
+    def _write_related(self, task: Dict, related: List[Dict]) -> bool:
+        """Write *related* into the enhancer zone and the ``related`` field."""
+        content = self._read(task["path"])
+        section = ""
+        if related:
+            section = "## 🔗 Related Items\n\n" + "".join(
+                f"- {self._link(item)} ({item['project']})\n" for item in related
+            )
+        elif "enhancer" not in extract_zones(content):
+            return False
+        new_content = set_zone(content, "enhancer", section)
+        data, body = parse_frontmatter(new_content)
+        if data:
+            data["related"] = [
+                f"[[{self._relative(item['path'])[:-3]}]]" for item in related
+            ]
+            new_content = render_frontmatter(data) + body
+        return self._write(task["path"], new_content)
 
     def improve_project_navigation(self) -> None:
-        """1C: Enhance INDEX.md for large projects."""
+        """1C: Add an overview to the INDEX.md of large projects."""
         logger.info("CATEGORY 1C: Project Navigation")
         improved = 0
-        for project_name, tasks in self.projects.items():
-            if len(tasks) > 10:
-                improved += self._enhance_project_index(project_name, tasks)
+        for project_name in sorted(self.projects):
+            tasks = self._tasks_in((project_name,))
+            index = self.vault_path / project_name / "INDEX.md"
+            if len(tasks) > 10 and self._exists(index):
+                improved += self._enhance_project_index(index, tasks)
         logger.info("Improved %d project indices.", improved)
+
+    def _enhance_project_index(self, index: Path, tasks: List[Dict]) -> bool:
+        grouped: Dict[str, list] = defaultdict(list)
+        for t in tasks:
+            grouped[t["context"]].append(t)
+        lines = [
+            "## 🧭 Overview",
+            "",
+            f"📊 **{len(tasks)} Items**",
+            "",
+            "## 🔍 Quick Filters",
+            "",
+            "- (tag:#active) Active Only",
+            "- (tag:#client) Client-Related",
+            "",
+        ]
+        labels = {"client": "Client", "method": "Methods", "learning": "Learning",
+                  "template": "Templates", "reference": "References", "general": "General"}
+        for context, label in labels.items():
+            if context in grouped:
+                lines += [f"### {label}", ""]
+                lines += [f"- {self._link(t)}" for t in grouped[context][:20]]
+                lines.append("")
+        # Only the enhancer zone: the rest belongs to the exporter
+        content = set_zone(self._read(index), "enhancer", "\n".join(lines))
+        return self._write(index, content)
 
     # ------------------------------------------------------------------
     # CATEGORY 2: KNOWLEDGE BASE
     # ------------------------------------------------------------------
 
     def implement_zettelkasten(self) -> None:
-        """2A: Create a Zettelkasten hub for '= Resources 4 Me'."""
+        """2A: Create a Zettelkasten hub for the resource project."""
         logger.info("CATEGORY 2A: Zettelkasten")
-        resources = [t for t in self.tasks if t["project"] == "= Resources 4 Me"]
+        folder = self._project_folder(self.config.resource_projects)
+        if not folder:
+            return
+        resources = self._tasks_in(self.config.resource_projects)
         categories = self._categorize_resources(resources)
-        self._create_zettelkasten_hub(categories)
-        logger.info("Created Zettelkasten for %d items.", len(resources))
+        lines = ["# 🧠 Zettelkasten - Knowledge Base Hub", ""]
+        for category, items in sorted(categories.items()):
+            lines += [f"### {category} ({len(items)} Items)", ""]
+            lines += [f"- {self._link(item)}" for item in items[:10]]
+            if len(items) > 10:
+                lines.append(f"- … and {len(items) - 10} more")
+            lines.append("")
+        self._write_hub(folder / "00_ZETTELKASTEN_HUB.md", "\n".join(lines))
+
+    def _categorize_resources(self, tasks: List[Dict]) -> Dict[str, List[Dict]]:
+        kw_map = {
+            "Core Concepts": ["konzept", "concept", "principle", "prinzip", "grundlagen"],
+            "Methods & Techniques": ["methode", "method", "technique", "technik", "prozess"],
+            "Case Studies": ["case", "example", "beispiel", "story", "geschichte"],
+            "Tools & Resources": ["tool", "vorlage", "template", "checklist", "worksheet"],
+            "References": ["referenz", "reference", "link", "artikel", "article", "buch"],
+        }
+        result: Dict[str, List[Dict]] = defaultdict(list)
+        for task in tasks:
+            text = f"{task['title']} {task['text']}".lower()
+            category = next(
+                (c for c, words in kw_map.items() if any(w in text for w in words)),
+                "General",
+            )
+            result[category].append(task)
+        return dict(result)
 
     def create_coaching_methods_book(self) -> None:
         """2B: Build a structured Coaching Methods Handbook file."""
         logger.info("CATEGORY 2B: Coaching Methods Book")
-        method_projects = frozenset(
-            ["Methoden Koffer", "Systemische Methoden", "@ Thought Tank Business", "@ Thought Tank"]
-        )
-        methods = [
-            t for t in self.tasks
-            if any(p in t["project"] for p in method_projects) and "#method" in t.get("tags", [])
-        ]
-        self._create_methods_book(methods)
-        logger.info("Created Methods Book with %d methods.", len(methods))
+        folder = self._project_folder(self.config.method_projects)
+        if not folder:
+            return
+        methods = self._tasks_in(self.config.method_projects)
+        lines = ["# 📖 Coaching Methods Handbook", ""]
+        for method in methods:
+            lines.append(f"### {self._link(method)}")
+            lines.append(f"**Quelle:** {method['project']}")
+            if method["text"]:
+                excerpt = " ".join(method["text"].split())[:200]
+                lines.append(f"\n{excerpt.replace('[[', '(').replace(']]', ')')}…")
+            lines.append("")
+        self._write_hub(folder / "_METHODS_BOOK.md", "\n".join(lines))
 
     # ------------------------------------------------------------------
     # CATEGORY 3: CLIENT HUB
@@ -148,50 +408,119 @@ class VaultEnhancer:
     def create_client_hub(self) -> None:
         """3A: Create _CLIENTS_HUB with profiles and linked resources."""
         logger.info("CATEGORY 3A: Client Hub")
+        if not self.clients:
+            return
         hub = self.vault_path / "_CLIENTS_HUB"
-        hub.mkdir(exist_ok=True)
-        self._create_client_hub_index(self.clients, hub)
-        created = sum(1 for c in self.clients if self._create_client_profile(c, hub))
-        logger.info("Created Client Hub with %d profiles.", created)
+        index = ["# 👥 Client Hub", "", f"Zentrale Verwaltung aller {len(self.clients)} Klienten.", ""]
+        used: Set[str] = set()
+        for client in sorted(self.clients, key=lambda c: (c["title"], str(c["path"]))):
+            base = sanitize_filename(client["title"]) or "client"
+            name, counter = base, 0
+            while name.casefold() in used:
+                counter += 1
+                name = f"{base}_{counter}"
+            used.add(name.casefold())
+            self._write_client_profile(client, hub / f"{name}.md")
+            index.append(
+                f"- {self.formatter.wikilink(f'_CLIENTS_HUB/{name}.md', client['title'])}"
+            )
+        self._write_hub(hub / "_INDEX.md", "\n".join(index) + "\n")
+
+    def _write_client_profile(self, client: Dict, path: Path) -> None:
+        title = client["title"].lower()
+        resources = [
+            t for t in self._tasks_in(self.config.client_resource_projects)
+            if title in f"{t['title']} {t['text']}".lower()
+        ]
+        lines = [f"# {client['title']}", "", "## 📋 Profil", ""]
+        if client.get("assignee"):
+            lines.append(f"**Coach:** {client['assignee']}")
+        if client.get("due_date"):
+            lines.append(f"**Nächster Termin:** {client['due_date']}")
+        lines += ["", "## 📚 Zugehörige Ressourcen", ""]
+        lines += [f"- {self._link(r)}" for r in resources[:10]] or [
+            "*Keine spezifischen Ressourcen*"
+        ]
+        lines += [
+            "", "## 📝 Original Task", "",
+            self._link(client, f"{client['title']} ({client['project']})"),
+            "", "---", "",
+            "[[_CLIENTS_HUB/_INDEX|← Client Hub]]", "",
+        ]
+        self._write_hub(path, "\n".join(lines))
 
     def implement_client_outcomes(self) -> None:
-        """3B: Create outcomes tracking template."""
+        """3B: Create the outcomes tracking sheet (once; the user fills it in)."""
         logger.info("CATEGORY 3B: Client Outcomes")
-        self._create_outcomes_tracker()
-        logger.info("Created outcomes tracker.")
+        if not self.clients:
+            return
+        lines = ["# 📈 Client Outcomes & Results", ""]
+        for client in sorted(self.clients, key=lambda c: c["title"]):
+            lines += [f"### {client['title']}", "- **Status:** Aktiv",
+                      "- **Outcome:** (To be documented)", ""]
+        self._create_once(
+            self.vault_path / "_CLIENTS_HUB" / "_OUTCOMES_TRACKER.md", "\n".join(lines)
+        )
 
     # ------------------------------------------------------------------
     # CATEGORY 5B: CLIENT PROJECT TEMPLATES
     # ------------------------------------------------------------------
 
     def create_client_templates(self) -> None:
-        """5B: Create reusable templates for new client projects."""
+        """5B: Create templates for new client projects (once)."""
         logger.info("CATEGORY 5B: Client Templates")
         folder = self.vault_path / "_CLIENT_TEMPLATES"
-        folder.mkdir(exist_ok=True)
-        self._create_templates_index(folder)
-        self._create_welcome_template(folder)
-        self._create_first_call_template(folder)
-        self._create_coaching_process_template(folder)
-        self._create_followup_template(folder)
-        self._create_resources_checklist_template(folder)
-        logger.info("Created client project templates in _CLIENT_TEMPLATES/.")
+        templates = {
+            "01_WELCOME_PACKAGE": (
+                "📦 Welcome Package",
+                "# 📦 Welcome Package - [CLIENT NAME]\n\n[Deine Willkommens-Info hier.]\n",
+            ),
+            "02_FIRST_CALL_AGENDA": (
+                "📞 Erstes Call Agenda",
+                "# 📞 Erstes Coaching-Call Agenda - [CLIENT NAME]\n\n"
+                "**Datum:** [DATE]  \n**Dauer:** 60 min\n\n"
+                "## Agenda\n\n1. Warm-up (10 min)\n2. Situation (15 min)\n"
+                "3. Goal Setting (15 min)\n4. Prozess (10 min)\n5. Closure (10 min)\n",
+            ),
+            "03_COACHING_PROCESS": (
+                "🎯 Coaching Process Blueprint",
+                "# 🎯 Coaching Process Blueprint - [CLIENT NAME]\n\n"
+                "## Phase 1: Discovery\n## Phase 2: Planning\n## Phase 3: Interventions\n"
+                "## Phase 4: Closure\n",
+            ),
+            "04_FOLLOWUP_SCHEDULE": (
+                "⏰ Follow-up Schedule",
+                "# ⏰ Follow-up Schedule - [CLIENT NAME]\n\n"
+                "## Meilensteine\n\n- [ ] Week 1\n- [ ] Week 4\n- [ ] Week 8\n",
+            ),
+            "05_RESOURCES_CHECKLIST": (
+                "✓ Resources Checklist",
+                "# ✓ Resources Checklist - [CLIENT NAME]\n\n"
+                "## Relevante Methoden\n\n- [ ] Aktives Zuhören\n- [ ] Reframing\n",
+            ),
+        }
+        index = ["# 📋 Client Project Templates", "",
+                 "Vorlagen für neue Client-Projekte. Copy & Paste in ein neues Client-Projekt!",
+                 "", "## Verfügbare Templates", ""]
+        for number, (name, (label, body)) in enumerate(templates.items(), start=1):
+            self._create_once(folder / f"{name}.md", body)
+            index.append(f"{number}. [[_CLIENT_TEMPLATES/{name}|{label}]]")
+        self._write_hub(folder / "_INDEX.md", "\n".join(index) + "\n")
 
     # ------------------------------------------------------------------
     # CATEGORY 6A: PERSONAL DASHBOARD
     # ------------------------------------------------------------------
 
     def create_personal_dashboard(self) -> None:
-        """6A: Generate a personal dashboard markdown file."""
+        """6A: Generate the dashboard; date queries are evaluated by Dataview."""
         logger.info("CATEGORY 6A: Personal Dashboard")
-        active = sum(1 for t in self.tasks if t["project"] == "_ Next")
-        priority = self._count_priority_tasks()
-        client_stats = {
-            "total_clients": len(self.clients),
-            "recently_updated": [c["title"] for c in self.clients[:5]],
-        }
+        next_project = self.config.active_projects[0]
+        next_tasks = self._tasks_in((next_project,))
+        active_projects = [
+            n for n, ts in self.projects.items() if ts and not n.startswith("_")
+        ]
         areas: Dict[str, int] = defaultdict(int)
-        for name, tasks in self.projects.items():
+        for name in self.projects:
             if name.startswith("_"):
                 area = "System"
             elif name.startswith("="):
@@ -202,34 +531,90 @@ class VaultEnhancer:
                 area = "Client Work"
             else:
                 area = "Active Projects"
-            areas[area] += len(tasks)
+            areas[area] += len(self._tasks_in((name,)))
 
-        total = len(self.tasks)
-        active_proj = sum(1 for n, ts in self.projects.items() if ts and not n.startswith("_"))
-        workload = {
-            "total_tasks": total,
-            "active_projects": active_proj,
-            "avg_tasks_per_project": total // active_proj if active_proj else 0,
-        }
+        total = sum(areas.values()) or 1
+        area_lines = []
+        for area, count in sorted(areas.items(), key=lambda x: (-x[1], x[0])):
+            share = count / total * 100
+            bar = "█" * int(share / 5) + "░" * (20 - int(share / 5))
+            area_lines.append(f"- **{area}** {bar} {int(share)}% ({count})")
 
-        dashboard_path = self.vault_path / "_PERSONAL_DASHBOARD.md"
-        dashboard_path.write_text(
-            self._build_dashboard(active, priority, client_stats, dict(areas), workload),
-            encoding="utf-8",
-        )
-        logger.info("Created personal dashboard at _PERSONAL_DASHBOARD.md.")
+        def query(condition: str) -> List[str]:
+            return [
+                "```dataview",
+                'TABLE due, project, assignee FROM ""',
+                f'WHERE type = "task" AND status = "open" AND {condition}',
+                "SORT due",
+                "```",
+            ]
+
+        links = [
+            (self.vault_path / "_CLIENTS_HUB" / "_INDEX.md", "👥 Client Hub"),
+            (self.vault_path / self.config.resource_projects[0] / "00_ZETTELKASTEN_HUB.md", "🧠 Zettelkasten"),
+            (self.vault_path / self.config.method_projects[0] / "_METHODS_BOOK.md", "📖 Methods Handbook"),
+            (self.vault_path / next_project / "INDEX.md", "⏳ Next Actions"),
+        ]
+        lines = [
+            "# 📊 Personal Dashboard", "",
+            "## 🎯 Snapshot", "",
+            f"- ⏳ Sofort ({next_project}): **{len(next_tasks)}**",
+            f"- 👥 Clients: **{len(self.clients)}**",
+            f"- 📁 Aktive Projekte: **{len(active_projects)}**",
+            "", "## ⏰ Überfällig", "",
+            *query("due AND due < date(today)"),
+            "", "## ⭐ Diese Woche", "",
+            *query("due >= date(today) AND due <= date(today) + dur(7 days)"),
+            "", f"## ⏳ {next_project}", "",
+            *([f"- [ ] {self._link(t)}" for t in next_tasks[:10]] or ["- (Keine)"]),
+            "", "## 📈 Verteilung", "",
+            *area_lines,
+            "", "## 🚀 Quick Links", "",
+            *[
+                f"- {self.formatter.wikilink(self._relative(p), label)}"
+                for p, label in links if self._exists(p)
+            ],
+            "",
+        ]
+        self._write_hub(self.vault_path / "_PERSONAL_DASHBOARD.md", "\n".join(lines))
 
     # ------------------------------------------------------------------
     # CATEGORY 6B: SEARCH & DISCOVERY
     # ------------------------------------------------------------------
 
     def create_search_discovery_tools(self) -> None:
-        """6B: Create search guide, faceted search, and random discovery files."""
+        """6B: Search guide, faceted search and discovery suggestions."""
         logger.info("CATEGORY 6B: Search & Discovery")
-        self._create_search_index()
-        self._create_faceted_search()
-        self._create_discovery_suggestions()
-        logger.info("Created search & discovery tools.")
+        folder = self._project_folder(self.config.resource_projects)
+        if not folder:
+            return
+        resources = self._tasks_in(self.config.resource_projects)
+
+        found: Dict[str, set] = defaultdict(set)
+        for task in resources:
+            for word in re.findall(r"\b\w+\b", task["title"].lower()):
+                if len(word) > 4:
+                    found[word].add(task["title"])
+        top = sorted(found.items(), key=lambda x: (-len(x[1]), x[0]))[:30]
+        self._write_hub(
+            folder / "_SEARCH_GUIDE.md",
+            f"# 🔍 Search Guide\n\n**Total Items:** {len(resources)}  \n"
+            f"**Indexed Keywords:** {len(found)}\n\n## Top Keywords\n\n"
+            + "".join(f"- `{word}` ({len(items)} items)\n" for word, items in top),
+        )
+        self._write_hub(
+            folder / "_FACETED_SEARCH.md",
+            "# 🔎 Faceted Search Interface\n\n"
+            "Nutze Tags, Pfad-Filter und Volltextsuche für gezielte Suchen.\n",
+        )
+        # Same picks for a whole week, so that repeated runs change nothing
+        year, week, _ = date.today().isocalendar()
+        picks = random.Random(f"{year}-{week}").sample(resources, min(7, len(resources)))
+        self._write_hub(
+            folder / "_RANDOM_DISCOVERY.md",
+            "# 🎲 Random Discovery\n\n"
+            + "".join(f"- {self._link(p)}\n" for p in picks),
+        )
 
     # ------------------------------------------------------------------
     # CATEGORY 7: CLIENT FILE REORGANIZATION
@@ -238,17 +623,16 @@ class VaultEnhancer:
     def reorganize_client_files(self, dry_run: bool = True) -> None:
         """7: Move generic client files into per-client folders when matchable.
 
-        The method only processes markdown files directly in ``Clients/`` with
-        generic names like ``Agenda_12.md``, ``Sessions_3.md``, ``Workspace.md``.
-        Files for which no client can be determined remain untouched.
-        With ``dry_run`` (default) the moves are only logged.  Real moves are
-        backed up to ``_Backups/`` and listed in ``_Reports/``.
+        Only files directly in the client project folder with generic names like
+        ``Agenda_12.md`` or ``Sessions_3.md`` are processed.  With ``dry_run``
+        (default) the moves are only logged.  Real moves are backed up to
+        ``_Backups/`` and listed in ``_Reports/``.
         """
         actions = VaultActions(self.vault_path)
         logger.info("CATEGORY 7: Client File Reorganization")
-        clients_dir = self.vault_path / "Clients"
-        if not clients_dir.exists() or not clients_dir.is_dir():
-            logger.warning("Clients folder does not exist: %s", clients_dir)
+        clients_dir = self._project_folder(self.config.client_projects)
+        if not clients_dir:
+            logger.warning("Client project folder does not exist.")
             return
 
         known_clients = self._build_known_client_aliases(clients_dir)
@@ -257,7 +641,7 @@ class VaultEnhancer:
         changed_folders: Set[Path] = set()
 
         for file_path in sorted(clients_dir.glob("*.md")):
-            if file_path.name in {"INDEX.md", "README.md"}:
+            if file_path.name in SKIP_FILENAMES:
                 continue
             if not _GENERIC_CLIENT_FILE_RE.match(file_path.name):
                 continue
@@ -268,49 +652,23 @@ class VaultEnhancer:
                 unmatched += 1
                 continue
 
-            client_dir = clients_dir / sanitize_filename(target_client)
+            client_dir = clients_dir / (sanitize_filename(target_client) or "client")
             if dry_run:
                 logger.info(
                     "[DRY RUN] Would move %s -> %s/", file_path.name, client_dir.name
                 )
                 continue
-            target_path = actions.move(file_path, client_dir)
+            actions.move(file_path, client_dir)
             moved += 1
             changed_folders.add(client_dir)
-            logger.debug("Moved %s -> %s", file_path.name, target_path)
 
         for folder in sorted(changed_folders):
             self._write_client_folder_index(folder, actions)
 
         logger.info(
             "Reorganized client files: moved=%d, unmatched=%d, client_folders=%d",
-            moved,
-            unmatched,
-            len(changed_folders),
+            moved, unmatched, len(changed_folders),
         )
-
-    # ------------------------------------------------------------------
-    # Run-all convenience
-    # ------------------------------------------------------------------
-
-    def run_all(self) -> None:
-        """Run all enhancement categories in sequence."""
-        if not self.tasks:
-            self.load()
-        logger.info("=" * 60)
-        logger.info("VAULT ENHANCEMENT — ALL CATEGORIES")
-        logger.info("=" * 60)
-        self.implement_smart_tagging()
-        self.implement_relationship_graph()
-        self.improve_project_navigation()
-        self.implement_zettelkasten()
-        self.create_coaching_methods_book()
-        self.create_client_hub()
-        self.implement_client_outcomes()
-        self.create_client_templates()
-        self.create_personal_dashboard()
-        self.create_search_discovery_tools()
-        logger.info("Enhancement complete.")
 
     # ------------------------------------------------------------------
     # Private: category 7 helpers
@@ -422,410 +780,8 @@ class VaultEnhancer:
             lines.append("- (Keine Dateien)")
         else:
             for file_path in files:
-                note = file_path.stem
-                lines.append(f"- [[{note}|{file_path.name}]]")
+                lines.append(
+                    f"- {self.formatter.wikilink(self._relative(file_path), file_path.name)}"
+                )
         lines += ["", f"Zuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}"]
         actions.overwrite(client_dir / "INDEX.md", "\n".join(lines))
-
-    # ------------------------------------------------------------------
-    # Private: tagging helpers
-    # ------------------------------------------------------------------
-
-    def _add_tags_to_file(self, file_path: Path, tags: List[str]) -> str:
-        """Return the file content with *tags* added to the frontmatter."""
-        content = file_path.read_text(encoding="utf-8")
-        data, body = parse_frontmatter(content)
-        if not data and content.startswith("---\n"):
-            logger.warning("Unreadable frontmatter, not tagging %s.", file_path)
-            return content
-        current = data.get("tags") or []
-        if isinstance(current, str):
-            current = [current]
-        new = sorted({t.lstrip("#") for t in tags} - set(current))
-        if not new:
-            return content
-        data["tags"] = current + new
-        return render_frontmatter(data) + body
-
-    # ------------------------------------------------------------------
-    # Private: relationship graph
-    # ------------------------------------------------------------------
-
-    def _find_related_items(self, task: Dict, min_similarity: float = 0.3) -> List[Dict]:
-        body = strip_zones(parse_frontmatter(task["content"])[1])
-        kw = self._extract_keywords(task["title"] + " " + body)
-        related = []
-        for other in self.tasks:
-            if other["path"] == task["path"]:
-                continue
-            other_kw = self._extract_keywords(other["title"])
-            denom = len(kw) + len(other_kw)
-            if denom > 0 and len(kw & other_kw) / denom >= min_similarity:
-                related.append(other)
-        return sorted(related, key=lambda x: x["title"])[:5]
-
-    def _extract_keywords(self, text: str):
-        stop = {
-            "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
-            "of", "with", "by", "from", "as", "is", "was", "are", "be", "been",
-            "being", "have", "has", "had", "do", "does", "did", "will", "would",
-            "could", "should", "may", "might", "must", "can", "this", "that",
-            "these", "those", "i", "you", "he", "she", "it", "we", "they",
-        }
-        words = re.findall(r"\b\w+\b", text.lower())
-        return set(w for w in words if w not in stop and len(w) > 3)
-
-    def _add_relationship_links(self, file_path: Path, related: List[Dict]) -> int:
-        """Write *related* into the enhancer zone and the ``related`` field."""
-        content = file_path.read_text(encoding="utf-8")
-        section = "## 🔗 Related Items\n\n"
-        for item in related:
-            link = item["filename"].replace(".md", "")
-            section += f"- [[{link}|{item['title']}]] ({item['project']})\n"
-        new_content = set_zone(content, "enhancer", section)
-        data, body = parse_frontmatter(new_content)
-        if data:
-            data["related"] = [
-                f"[[{item['filename'].replace('.md', '')}]]" for item in related
-            ]
-            new_content = render_frontmatter(data) + body
-        if new_content == content:
-            return 0
-        file_path.write_text(new_content, encoding="utf-8")
-        return 1
-
-    def _enhance_project_index(self, project_name: str, tasks: List[Dict]) -> int:
-        index_path = self.vault_path / project_name / "INDEX.md"
-        if not index_path.exists():
-            return 0
-        grouped: Dict[str, list] = defaultdict(list)
-        for t in tasks:
-            grouped[t["context"]].append(t)
-        lines = [
-            "## 🧭 Overview",
-            "",
-            f"📊 **{len(tasks)} Items** | Last Updated: {datetime.now().strftime('%Y-%m-%d')}",
-            "",
-            "## 🔍 Quick Filters",
-            "",
-            "- (tag:#active) Active Only",
-            "- (tag:#priority) Priority",
-            "- (tag:#client) Client-Related",
-            "",
-        ]
-        label = {"active": "Active", "client": "Client", "method": "Methods",
-                 "learning": "Learning", "reference": "References", "general": "General"}
-        for ctx in ("active", "client", "method", "learning", "reference", "general"):
-            if ctx in grouped:
-                lines.append(f"### {label.get(ctx, ctx)}")
-                lines.append("")
-                for t in sorted(grouped[ctx], key=lambda x: x["title"])[:20]:
-                    fname = t["filename"].replace(".md", "")
-                    lines.append(f"- [[{fname}|{t['title']}]]")
-                lines.append("")
-        # Only the enhancer zone: the rest belongs to the exporter
-        content = index_path.read_text(encoding="utf-8")
-        index_path.write_text(
-            set_zone(content, "enhancer", "\n".join(lines)), encoding="utf-8"
-        )
-        return 1
-
-    # ------------------------------------------------------------------
-    # Private: knowledge base
-    # ------------------------------------------------------------------
-
-    def _categorize_resources(self, tasks: List[Dict]) -> Dict[str, List[Dict]]:
-        kw_map = {
-            "Core Concepts": ["konzept", "concept", "principle", "prinzip", "grundlagen"],
-            "Methods & Techniques": ["methode", "method", "technique", "technik", "prozess"],
-            "Case Studies": ["case", "example", "beispiel", "story", "geschichte"],
-            "Tools & Resources": ["tool", "vorlage", "template", "checklist", "worksheet"],
-            "References": ["referenz", "reference", "link", "artikel", "article", "buch"],
-        }
-        result: Dict[str, List[Dict]] = defaultdict(list)
-        for task in tasks:
-            text = (task["title"] + " " + task["content"]).lower()
-            placed = False
-            for cat, keywords in kw_map.items():
-                if any(kw in text for kw in keywords):
-                    result[cat].append(task)
-                    placed = True
-                    break
-            if not placed:
-                result["General"].append(task)
-        return dict(result)
-
-    def _create_zettelkasten_hub(self, categories: Dict[str, List[Dict]]) -> None:
-        hub_path = self.vault_path / "= Resources 4 Me" / "00_ZETTELKASTEN_HUB.md"
-        hub_path.parent.mkdir(exist_ok=True)
-        lines = ["# 🧠 Zettelkasten - Knowledge Base Hub", "", ""]
-        for cat, items in sorted(categories.items()):
-            lines.append(f"### {cat} ({len(items)} Items)")
-            lines.append("")
-            for item in sorted(items, key=lambda x: x["title"])[:10]:
-                fname = item["filename"].replace(".md", "")
-                lines.append(f"- [[{fname}|{item['title']}]]")
-            if len(items) > 10:
-                lines.append(f"- … and {len(items) - 10} more")
-            lines.append("")
-        lines.append(f"\nZuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}")
-        hub_path.write_text("\n".join(lines), encoding="utf-8")
-
-    def _create_methods_book(self, methods: List[Dict]) -> None:
-        book_path = self.vault_path / "Methoden Koffer" / "_METHODS_BOOK.md"
-        book_path.parent.mkdir(exist_ok=True)
-        lines = ["# 📖 Coaching Methods Handbook", "", ""]
-        for m in sorted(methods, key=lambda x: x["title"]):
-            fname = m["filename"].replace(".md", "")
-            lines.append(f"### [[{fname}|{m['title']}]]")
-            lines.append(f"**Quelle:** {m['project']}")
-            desc_match = re.search(r"## Description\n\n(.+?)(?:\n##|\Z)", m["content"], re.DOTALL)
-            if desc_match:
-                lines.append(f"\n{desc_match.group(1).strip()[:200]}…")
-            lines.append("")
-        lines.append(f"\nZuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}")
-        book_path.write_text("\n".join(lines), encoding="utf-8")
-
-    # ------------------------------------------------------------------
-    # Private: client hub
-    # ------------------------------------------------------------------
-
-    def _create_client_hub_index(self, clients: List[Dict], hub: Path) -> None:
-        lines = [f"# 👥 Client Hub", "", f"Zentrale Verwaltung aller {len(clients)} Klienten.", ""]
-        for c in sorted(clients, key=lambda x: x["title"]):
-            fname = sanitize_filename(c["title"])
-            lines.append(f"- [[_CLIENTS_HUB/{fname}|{c['title']}]]")
-        lines.append(f"\nZuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}")
-        (hub / "_INDEX.md").write_text("\n".join(lines), encoding="utf-8")
-
-    def _create_client_profile(self, client: Dict, hub: Path) -> bool:
-        try:
-            fname = sanitize_filename(client["title"])
-            resources = [
-                t for t in self.tasks
-                if t["project"] == "= Resources 4 Clients"
-                and (client["title"].lower() in t["title"].lower()
-                     or client["title"].lower() in t["content"].lower())
-            ]
-            lines = [
-                f"# {client['title']}", "",
-                "## 📋 Profil", "",
-                f"**Zuletzt aktualisiert:** {datetime.now().strftime('%Y-%m-%d')}", "",
-            ]
-            if client.get("assignee"):
-                lines.append(f"**Coach:** {client['assignee']}")
-            if client.get("due_date"):
-                lines.append(f"**Nächster Termin:** {client['due_date']}")
-            lines += ["", "## 📚 Zugehörige Ressourcen", ""]
-            if resources:
-                for r in resources[:10]:
-                    rf = r["filename"].replace(".md", "")
-                    lines.append(f"- [[{rf}|{r['title']}]]")
-            else:
-                lines.append("*Keine spezifischen Ressourcen*")
-            orig = client["filename"].replace(".md", "")
-            lines += [
-                "", "## 📝 Original Task", "",
-                f"[[{orig}|{client['title']} (Clients)]]",
-                "", "---", "",
-                "[[_CLIENTS_HUB/_INDEX|← Client Hub]]",
-            ]
-            (hub / f"{fname}.md").write_text("\n".join(lines), encoding="utf-8")
-            return True
-        except Exception as exc:
-            logger.warning("Could not create profile for %s: %s", client.get("title"), exc)
-            return False
-
-    def _create_outcomes_tracker(self) -> None:
-        path = self.vault_path / "_CLIENTS_HUB" / "_OUTCOMES_TRACKER.md"
-        path.parent.mkdir(exist_ok=True)
-        lines = ["# 📈 Client Outcomes & Results", ""]
-        for c in sorted(self.clients, key=lambda x: x["title"])[:15]:
-            lines += [f"### {c['title']}", "- **Status:** Aktiv", "- **Outcome:** (To be documented)", ""]
-        lines.append(f"\nZuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}")
-        path.write_text("\n".join(lines), encoding="utf-8")
-
-    # ------------------------------------------------------------------
-    # Private: client templates (5B)
-    # ------------------------------------------------------------------
-
-    def _create_templates_index(self, folder: Path) -> None:
-        content = f"""# 📋 Client Project Templates
-
-Vorlagen für neue Client-Projekte. Copy & Paste in ein neues Client-Projekt!
-
-## Verfügbare Templates
-
-1. [[_CLIENT_TEMPLATES/01_WELCOME_PACKAGE|📦 Welcome Package]]
-2. [[_CLIENT_TEMPLATES/02_FIRST_CALL_AGENDA|📞 Erstes Call Agenda]]
-3. [[_CLIENT_TEMPLATES/03_COACHING_PROCESS|🎯 Coaching Process Blueprint]]
-4. [[_CLIENT_TEMPLATES/04_FOLLOWUP_SCHEDULE|⏰ Follow-up Schedule]]
-5. [[_CLIENT_TEMPLATES/05_RESOURCES_CHECKLIST|✓ Resources Checklist]]
-
----
-
-Zuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}
-"""
-        (folder / "_INDEX.md").write_text(content, encoding="utf-8")
-
-    def _create_welcome_template(self, folder: Path) -> None:
-        (folder / "01_WELCOME_PACKAGE.md").write_text(
-            "# 📦 Welcome Package - [CLIENT NAME]\n\n[Deine Willkommens-Info hier.]\n",
-            encoding="utf-8",
-        )
-
-    def _create_first_call_template(self, folder: Path) -> None:
-        (folder / "02_FIRST_CALL_AGENDA.md").write_text(
-            "# 📞 Erstes Coaching-Call Agenda - [CLIENT NAME]\n\n"
-            "**Datum:** [DATE]  \n**Dauer:** 60 min\n\n"
-            "## Agenda\n\n1. Warm-up (10 min)\n2. Situation (15 min)\n"
-            "3. Goal Setting (15 min)\n4. Prozess (10 min)\n5. Closure (10 min)\n",
-            encoding="utf-8",
-        )
-
-    def _create_coaching_process_template(self, folder: Path) -> None:
-        (folder / "03_COACHING_PROCESS.md").write_text(
-            "# 🎯 Coaching Process Blueprint - [CLIENT NAME]\n\n"
-            "## Phase 1: Discovery\n## Phase 2: Planning\n## Phase 3: Interventions\n"
-            "## Phase 4: Closure\n",
-            encoding="utf-8",
-        )
-
-    def _create_followup_template(self, folder: Path) -> None:
-        (folder / "04_FOLLOWUP_SCHEDULE.md").write_text(
-            "# ⏰ Follow-up Schedule - [CLIENT NAME]\n\n"
-            "## Meilensteine\n\n- [ ] Week 1\n- [ ] Week 4\n- [ ] Week 8\n",
-            encoding="utf-8",
-        )
-
-    def _create_resources_checklist_template(self, folder: Path) -> None:
-        (folder / "05_RESOURCES_CHECKLIST.md").write_text(
-            "# ✓ Resources Checklist - [CLIENT NAME]\n\n"
-            "## Relevante Methoden\n\n- [ ] Aktives Zuhören\n- [ ] Reframing\n",
-            encoding="utf-8",
-        )
-
-    # ------------------------------------------------------------------
-    # Private: personal dashboard utilities (6A)
-    # ------------------------------------------------------------------
-
-    def _count_priority_tasks(self) -> int:
-        count = 0
-        for t in self.tasks:
-            if t.get("due_date"):
-                try:
-                    due = datetime.strptime(t["due_date"], "%Y-%m-%d")
-                    if 0 <= (due - datetime.now()).days <= 7:
-                        count += 1
-                except ValueError:
-                    pass
-        return count
-
-    def _build_dashboard(
-        self,
-        active: int,
-        priority: int,
-        clients: Dict,
-        areas: Dict[str, int],
-        workload: Dict,
-    ) -> str:
-        total_areas = sum(areas.values()) or 1
-        area_lines = ""
-        for area, count in sorted(areas.items(), key=lambda x: x[1], reverse=True):
-            pct = count / total_areas * 100
-            bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
-            area_lines += f"- **{area:25}** {bar} {int(pct)}% ({count})\n"
-
-        next_items = "\n".join(
-            f"- [ ] {t['title']}" for t in self.tasks if t["project"] == "_ Next"
-        )[:300] or "- (Keine)"
-
-        return f"""# 📊 Personal Dashboard
-
-**Last Updated:** {datetime.now().strftime('%Y-%m-%d %H:%M')}
-
----
-
-## 🎯 Snapshot
-
-- ⏳ Sofort (_ Next): **{active}**
-- ⭐ Diese Woche: **{priority}**
-- 👥 Clients: **{clients['total_clients']}**
-- 📁 Aktive Projekte: **{workload['active_projects']}**
-
----
-
-## 📈 Time Breakdown
-
-{area_lines}
-
----
-
-## 🎯 Diese Woche Action Items
-
-{next_items}
-
----
-
-## 🚀 Quick Links
-
-- [[_CLIENTS_HUB/_INDEX|👥 Client Hub]]
-- [[= Resources 4 Me/00_ZETTELKASTEN_HUB|🧠 Zettelkasten]]
-- [[Methoden Koffer/_METHODS_BOOK|📖 Methods Handbook]]
-- [[_ Next|⏳ Next Actions]]
-
----
-
-Zuletzt generiert: {datetime.now().strftime('%Y-%m-%d %H:%M')}
-"""
-
-    # ------------------------------------------------------------------
-    # Private: search & discovery (6B)
-    # ------------------------------------------------------------------
-
-    def _create_search_index(self) -> None:
-        path = self.vault_path / "= Resources 4 Me" / "_SEARCH_GUIDE.md"
-        path.parent.mkdir(exist_ok=True)
-        resources = [t for t in self.tasks if t["project"] == "= Resources 4 Me"]
-        keywords: Dict[str, list] = defaultdict(list)
-        for t in resources[:100]:
-            for w in re.findall(r"\b\w+\b", t["title"].lower()):
-                if len(w) > 4:
-                    keywords[w].append(t["title"])
-        top_kw = "\n".join(
-            f"- `{kw}` ({len(set(v))} items)"
-            for kw, v in sorted(keywords.items(), key=lambda x: len(x[1]), reverse=True)[:30]
-        )
-        content = (
-            f"# 🔍 Search Guide\n\n"
-            f"**Total Items:** {len(resources)}  \n"
-            f"**Indexed Keywords:** {len(keywords)}  \n"
-            f"**Last Updated:** {datetime.now().strftime('%Y-%m-%d')}\n\n"
-            f"## Top Keywords\n\n{top_kw}\n"
-        )
-        path.write_text(content, encoding="utf-8")
-
-    def _create_faceted_search(self) -> None:
-        path = self.vault_path / "= Resources 4 Me" / "_FACETED_SEARCH.md"
-        path.parent.mkdir(exist_ok=True)
-        path.write_text(
-            "# 🔎 Faceted Search Interface\n\n"
-            "Nutze Tags, Pfad-Filter und Volltextsuche für gezielte Suchen.\n\n"
-            f"Zuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}\n",
-            encoding="utf-8",
-        )
-
-    def _create_discovery_suggestions(self) -> None:
-        path = self.vault_path / "= Resources 4 Me" / "_RANDOM_DISCOVERY.md"
-        path.parent.mkdir(exist_ok=True)
-        resources = [t for t in self.tasks if t["project"] == "= Resources 4 Me"]
-        random.seed(int(datetime.now().strftime("%Y%m%d")))
-        picks = random.sample(resources, min(7, len(resources)))
-        picks_lines = "\n".join(
-            f"- [[{p['filename'].replace('.md', '')}|{p['title']}]]" for p in picks
-        )
-        path.write_text(
-            f"# 🎲 Random Discovery\n\n{picks_lines}\n\n"
-            f"Zuletzt aktualisiert: {datetime.now().strftime('%Y-%m-%d')}\n",
-            encoding="utf-8",
-        )

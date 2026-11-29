@@ -36,7 +36,9 @@ Plan 02 hat innerhalb einer Phase Vorrang.
 
 ### N5 – Lauf-Bericht im Vault
 
-- [ ] offen · Abhängig von: Plan 02/R8
+- [x] erledigt · Abhängig von: Plan 02/R8
+
+Erledigt: 2026-11-29, `format_export_report()`, History mit 10 Dateien; `SKIP_DIRS` enthält zusätzlich die Enhancer-Ordner.
 
 1. Nach jedem Lauf `<vault>/_Reports/Export-Report.md` schreiben (überschreiben). Inhalt: Zeitpunkt, Dauer, Ergebnis
    (`OK`/`PARTIAL`/…), Zähler (neu, aktualisiert, unverändert, übersprungen, archiviert, Referenzen, Attachments),
@@ -58,7 +60,9 @@ Scanner-Test: `_Reports` wird übersprungen, ein Projektordner `_ Next` nicht.
 
 ### N3 – Korrekte Links
 
-- [ ] offen · Abhängig von: Plan 02/R2, R3
+- [x] erledigt · Abhängig von: Plan 02/R2, R3
+
+Erledigt: 2026-11-29, Vault-relative Links in Export, Enhancer und Cleanup; `assert_no_dead_links`. Referenzen und Indizes entstehen erst nach allen Tasks.
 
 **Problem:**
 - `MarkdownFormatter.format_project_index()` verlinkt `[[sanitize_filename(task_name)]]` statt des tatsächlichen Dateinamens.
@@ -142,7 +146,9 @@ Erledigt: 2026-11-29, `src/export/frontmatter.py`. `--no-frontmatter` gilt nur f
 
 ### N1 – Gelöschte, verschobene und erledigte Tasks abbilden
 
-- [ ] offen · Abhängig von: Plan 02/R5, R2, R3, R7, R14, N2
+- [x] erledigt · Abhängig von: Plan 02/R5, R2, R3, R7, R14, N2
+
+Erledigt: 2026-11-29, `src/export/archiver.py`. Zusätzlich: Workspace wird im State gemerkt (sonst sähe alles gelöscht aus); archivierte Projekte wandern als ganzer Ordner mit angepassten Links und kommen bei Reaktivierung zurück.
 
 **Problem:** Der Exporter fügt nur hinzu und aktualisiert. Ein in Asana gelöschter oder verschobener Task bleibt lokal unverändert
 stehen und wirkt aktuell.
@@ -174,7 +180,9 @@ stehen und wirkt aktuell.
 
 ### N4 – Einheitliche Kommandozeile
 
-- [ ] offen · Abhängig von: Plan 02/R8, R11a, R2
+- [x] erledigt · Abhängig von: Plan 02/R8, R11a, R2
+
+Erledigt: 2026-11-29, `src/cli.py`, dünne Wrapper, `VaultWriter` für `--dry-run`. `verify` nutzt den Read-only-Client; die alte Token-Formatprüfung (lehnte echte Tokens ab) ist entfernt.
 
 1. Neues Modul `src/cli.py` mit `argparse`-Unterbefehlen, aufrufbar mit `python3 -m src.cli <befehl>`:
    - `export` – alle bisherigen Optionen von `asana_obsidian_exporter.py` plus `--dry-run`, `--full-resync`, `--rebuild-state`,
@@ -200,7 +208,9 @@ Wrapper-Skripte rufen `src.cli.main` auf (Mock).
 
 ### N6 – Mehr Daten aus Asana (nur lesend)
 
-- [ ] offen · Abhängig von: N4
+- [x] erledigt · Abhängig von: N4
+
+Erledigt: 2026-11-29, Alle sechs Punkte. Endpunkte gegen die Asana-Doku geprüft; nicht verfügbare Status-Updates (402/403/404) zählen nicht als Fehler. Projektbeschreibung kommt aus `notes` (vorher fälschlich `description`).
 
 1. **Workspace-Auswahl:** `AsanaApiClient.get_workspace_id()` nimmt heute den ersten Workspace. Neu: `--workspace <Name oder GID>`.
    Hat der User mehrere Workspaces und keine Angabe → Liste ausgeben und mit Exit 2 abbrechen. Bei genau einem → diesen nehmen.
@@ -220,7 +230,9 @@ Wrapper-Skripte rufen `src.cli.main` auf (Mock).
 
 ### N7 – Bessere Ergebnisse im Enhancer
 
-- [ ] offen · Abhängig von: N2, Plan 02/R10
+- [x] erledigt · Abhängig von: N2, Plan 02/R10
+
+Erledigt: 2026-11-29, Wie geplant. Kontext-Erkennung prüft zusätzlich den Projektnamen.
 
 1. **Zeitabhängige Tags entfernen:** `#priority` und `#overdue` aus `VaultScanner._generate_tags()` streichen (sie sind am Folgetag falsch).
    Das Dashboard (`VaultEnhancer.create_personal_dashboard()` / `_build_dashboard()`) bekommt stattdessen Dataview-Abfragen auf `due`
@@ -241,7 +253,9 @@ Dashboard enthält keine statischen `#overdue`-Tags.
 
 ### N8 – Enhancer wiederholbar und sicher
 
-- [ ] offen · Abhängig von: Plan 02/R14, N7
+- [x] erledigt · Abhängig von: Plan 02/R14, N7
+
+Erledigt: 2026-11-29, Idempotent und mit Dry-Run. Vorlagen und Outcomes-Tracker werden nur einmal angelegt; keine Ordner mehr für nicht vorhandene Projekte.
 
 1. `enhance --dry-run` zeigt pro Datei, was sich ändern würde (unified diff, gekürzt auf 20 Zeilen pro Datei).
 2. Idempotenz: Zwei Läufe hintereinander ergeben byte-identische Dateien. Dafür alle erzeugten Listen sortieren und keine
@@ -255,7 +269,9 @@ Dashboard enthält keine statischen `#overdue`-Tags.
 
 ### N9 – Konfigurationsdatei statt fester Namen
 
-- [ ] offen · Abhängig von: N7
+- [x] erledigt · Abhängig von: N7
+
+Erledigt: 2026-11-29, `VaultConfig` in `src/config.py`; zusätzlicher Schlüssel `client_resources`. Unbekannte Schlüssel sind ein Fehler.
 
 **Problem:** Persönliche Projektnamen stehen im Code: in `src/vault/scanner.py` (`_NEXT_PROJECTS`, `_CLIENT_PROJECTS`,
 `_METHOD_PROJECTS`, `_LEARNING_PROJECTS`), `"Clients"` und `"= Resources 4 Me"` in `src/vault/enhancer.py`, `"Clients"` und
@@ -273,7 +289,9 @@ Dashboard enthält keine statischen `#overdue`-Tags.
 
 ### N10 – README aktualisieren
 
-- [ ] offen · Abhängig von: allen anderen Aufgaben
+- [x] erledigt · Abhängig von: allen anderen Aufgaben
+
+Erledigt: 2026-11-29, README neu geschrieben, `SUBTASK_FORMAT_EXAMPLE.md` aktualisiert.
 
 README auf den neuen Stand bringen: Hinweis „nur lesend“ ganz oben, Unterbefehle, Frontmatter-Felder und Beispiel-Abfragen,
 Archiv-Logik, Report, Konfigurationsdatei, regelmäßige Läufe, aktualisierte Projektstruktur und Testanzahl. Changelog-Eintrag

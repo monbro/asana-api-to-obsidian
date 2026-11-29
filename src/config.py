@@ -5,9 +5,10 @@ All magic numbers and shared configuration live here so they are documented
 and easy to adjust in one place.
 """
 
-from dataclasses import dataclass, field
+import tomllib
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -49,8 +50,8 @@ TASK_OPT_FIELDS: str = (
     "completed_by.email,due_on,due_at,start_on,start_at,assignee.name,"
     "assignee.email,assignee_status,created_by.name,created_by.email,"
     "created_at,modified_at,followers.name,followers.email,custom_fields,"
-    "attachments,projects.name,tags.name,parent.name,num_subtasks,"
-    "num_attachments,resource_type,resource_subtype,approval_status,"
+    "projects.name,tags.name,parent.name,num_subtasks,"
+    "resource_type,resource_subtype,approval_status,"
     "permalink_url,html_notes,memberships.section.name,memberships.section.gid"
 )
 
@@ -59,7 +60,7 @@ SUBTASK_OPT_FIELDS: str = (
     "completed_by.email,due_on,due_at,start_on,start_at,assignee.name,"
     "assignee.email,assignee_status,created_by.name,created_by.email,"
     "created_at,modified_at,followers.name,followers.email,custom_fields,"
-    "attachments,num_subtasks,resource_type,resource_subtype,approval_status,"
+    "num_subtasks,resource_type,resource_subtype,approval_status,"
     "permalink_url,html_notes"
 )
 
@@ -74,10 +75,10 @@ STORY_OPT_FIELDS: str = (
 # ---------------------------------------------------------------------------
 
 FILENAME_MAX_LENGTH: int = 200
-"""OS-safe maximum character length for generated filenames."""
+"""Maximum UTF-8 byte length of generated filenames (file systems allow 255)."""
 
-FILENAME_INVALID_CHARS: str = '<>:"/\\|?*'
-"""Characters that are invalid in filenames on Windows and/or macOS/Linux."""
+FILENAME_INVALID_CHARS: str = '<>:"/\\|?*#^[]'
+"""Characters invalid in filenames, or breaking Obsidian wikilinks (``#^[]|``)."""
 
 STATE_FILENAME: str = ".asana_export_state.json"
 """Name of the incremental-backup state file stored in the vault root."""
@@ -89,7 +90,14 @@ STATE_FILENAME: str = ".asana_export_state.json"
 SKIP_FILENAMES: frozenset = frozenset({"INDEX.md", "README.md"})
 """Markdown filenames that the vault scanner always skips."""
 
-SKIP_DIRS: frozenset = frozenset({"_Reports", "_Archive", "_Backups"})
+ARCHIVE_DIR: str = "_Archive"
+MY_TASKS_FOLDER: str = "_My Tasks"
+MY_TASKS_GID: str = "my_tasks"
+"""Pseudo project GID for the user's own tasks without any project."""
+
+SKIP_DIRS: frozenset = frozenset(
+    {"_Reports", "_Archive", "_Backups", "_CLIENTS_HUB", "_CLIENT_TEMPLATES"}
+)
 """Vault folders of the tool itself; the scanner ignores them."""
 
 SUBTASK_FETCH_DEPTH: int = 2
@@ -165,3 +173,130 @@ class ExporterSettings:
 
     rebuild_state: bool = False
     """Discard the state file and rebuild it from the files in the vault."""
+
+    dry_run: bool = False
+    """Read from Asana and report, but write nothing."""
+
+    apply_archive: bool = False
+    """Really move files of deleted/removed tasks into ``_Archive/``."""
+
+    archive_completed: bool = False
+    """Also archive files of completed tasks (needs ``apply_archive``)."""
+
+    workspace: Optional[str] = None
+    """Workspace name or GID; required if the user has more than one."""
+
+    include_archived: bool = False
+    """Also export archived projects (into ``_Archive/Projects/``)."""
+
+    subtask_depth: int = SUBTASK_FETCH_DEPTH
+    """How many levels of subtasks are embedded."""
+
+    include_history: bool = False
+    """Add Asana's system stories as a collapsed history block."""
+
+
+# ---------------------------------------------------------------------------
+# Vault configuration (optional <vault>/.asana2obsidian.toml)
+# ---------------------------------------------------------------------------
+
+CONFIG_FILENAME: str = ".asana2obsidian.toml"
+
+
+class ConfigError(RuntimeError):
+    """The configuration file is missing or invalid."""
+
+
+@dataclass(frozen=True)
+class VaultConfig:
+    """Project names and thresholds used by scanner, enhancer and cleanup.
+
+    Names refer to project folders in the vault.  Where one folder is needed
+    (dashboard, hub files, client reorganisation) the first entry is used.
+    """
+
+    active_projects: Tuple[str, ...] = ("_ Next", "_ Inbox (Business)", "_ Scheduled")
+    client_projects: Tuple[str, ...] = ("Clients",)
+    client_resource_projects: Tuple[str, ...] = ("= Resources 4 Clients",)
+    method_projects: Tuple[str, ...] = (
+        "Methoden Koffer",
+        "Systemische Methoden",
+        "@ Thought Tank Business",
+        "@ Thought Tank",
+    )
+    learning_projects: Tuple[str, ...] = (
+        "= How to coach _ Read _ Research",
+        "ICA Ausbildung",
+        "@ Read _ Watch Coaching",
+    )
+    resource_projects: Tuple[str, ...] = ("= Resources 4 Me",)
+    related_min_similarity: float = 0.15
+    related_max_items: int = 5
+    guide_whitelist: Tuple[str, ...] = (
+        "Anleitung digitale Zusammenarbeit.md",
+        "Anleitung Onlinekurs Zugang.md",
+        "Business Profiling.md",
+        "Coaching Contract.md",
+        "Onboarding Checkliste.md",
+        "Willkommensinfo Coaching.md",
+    )
+
+
+_CONFIG_KEYS = {
+    "projects": {
+        "active": "active_projects",
+        "clients": "client_projects",
+        "client_resources": "client_resource_projects",
+        "methods": "method_projects",
+        "learning": "learning_projects",
+        "resources": "resource_projects",
+    },
+    "enhancer": {
+        "related_min_similarity": "related_min_similarity",
+        "related_max_items": "related_max_items",
+    },
+    "cleanup": {"guide_whitelist": "guide_whitelist"},
+}
+
+
+def load_vault_config(vault_path: Path, path: Optional[Path] = None) -> VaultConfig:
+    """Read the configuration file; without one all defaults apply.
+
+    Raises:
+        ConfigError: If an explicit *path* is missing or the file is invalid.
+    """
+    if path is None:
+        path = vault_path / CONFIG_FILENAME
+        if not path.is_file():
+            return VaultConfig()
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+    defaults = VaultConfig()
+    values = {}
+    for section, entries in data.items():
+        keys = _CONFIG_KEYS.get(section)
+        if keys is None or not isinstance(entries, dict):
+            raise ConfigError(f"{path}: unknown section [{section}]")
+        for key, value in entries.items():
+            if key not in keys:
+                raise ConfigError(f"{path}: unknown key {section}.{key}")
+            name = keys[key]
+            values[name] = _check(f"{path}: {section}.{key}", value, getattr(defaults, name))
+    return replace(defaults, **values)
+
+
+def _check(label: str, value, default):
+    if isinstance(default, tuple):
+        if isinstance(value, list) and all(isinstance(v, str) and v for v in value):
+            if value or label.endswith("guide_whitelist"):
+                return tuple(value)
+        raise ConfigError(f"{label} must be a non-empty list of strings")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{label} must be a number")
+    if isinstance(default, int) and not isinstance(value, int):
+        raise ConfigError(f"{label} must be a whole number")
+    return value

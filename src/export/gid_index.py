@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from src.config import SKIP_FILENAMES
+from src.config import ARCHIVE_DIR, SKIP_FILENAMES
 from src.export.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,12 @@ class GidIndex:
         with self._lock:
             if self._tasks is None:
                 self._tasks = {}
-                for path in sorted(self._vault.rglob("*.md")):
+                # Live files first: they win over archived ones
+                paths = sorted(
+                    self._vault.rglob("*.md"),
+                    key=lambda p: (ARCHIVE_DIR in p.relative_to(self._vault).parts, p),
+                )
+                for path in paths:
                     self._add(path)
             return self._tasks, self._references
 

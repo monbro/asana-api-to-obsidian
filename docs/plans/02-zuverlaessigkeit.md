@@ -83,7 +83,7 @@ Erledigt: 2026-11-29, `AsanaApiError`; Teil-Listen werden nie zurückgegeben. Ab
 
 - [x] erledigt · Abhängig von: R5
 
-Erledigt: 2026-11-29, `src/api/rate_limiter.py`, `_send_with_retry()`. 401/403 brechen nur ab, wenn sie von Asana selbst kommen, nicht vom Datei-Speicher. Download-URLs werden nicht geloggt (Signaturen).
+Erledigt: 2026-11-29, `src/api/rate_limiter.py`, `_send_with_retry()`. Nur 401 von Asana bricht den Lauf ab; 403 betrifft eine einzelne Ressource (nachgebessert in der Plan-03-Runde, Abweichung von Punkt 5). Download-URLs werden nicht geloggt (Signaturen).
 
 **Problem:** `_api_request()` schläft vor jedem Request 0,2 s, aber jeder Worker-Thread für sich (Default 8 Worker → bis ~40 req/s).
 Nach 5 × HTTP 429 wird aufgegeben. 5xx, Timeouts und Verbindungsfehler werden gar nicht wiederholt.
@@ -292,7 +292,7 @@ eine Konfliktkopie. Außerdem überschreibt der Exporter `INDEX.md`, nachdem `im
 
 - [x] erledigt · Abhängig von: R4, R9, Plan 01/S5
 
-Erledigt: 2026-11-29, Download nach `.part`, Größenprüfung, vault-relative Embeds, Lock pro Attachment. Nach `--rebuild-state` werden Anhänge erneut geladen (neben den alten, mit `_1`), weil ihr State nicht aus den Dateien ableitbar ist.
+Erledigt: 2026-11-29, Download nach `.part`, Größenprüfung, vault-relative Embeds, Lock pro Attachment. Nach `--rebuild-state` werden Anhänge erneut geladen; identische vorhandene Dateien werden wiederverwendet (nachgebessert in der Plan-03-Runde).
 
 **Problem:** `download_attachment()` schreibt direkt in die Zieldatei (bei Abbruch bleibt eine Teil-Datei, der nächste Versuch legt
 `_1` an). `AsanaExporter._resolve_attachment()` hält `_attachment_lock` während des ganzen Downloads (alle Downloads laufen seriell).

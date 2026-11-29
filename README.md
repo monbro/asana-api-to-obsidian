@@ -1,133 +1,162 @@
 # Asana to Obsidian Vault Exporter
 
-Ein umfassendes Python-Skript zum Exportieren eines kompletten Asana-Workspaces (kostenlos) in eine lokale Obsidian-Vault mit vollständiger Metadaten-Erhaltung, Anhängen und inkrementellen Backups.
+> **Nur lesend:** Das Tool verändert in Asana nie etwas. Erlaubt sind ausschließlich `GET` und `HEAD`; jede schreibende
+> Anfrage wird im Code blockiert (`ReadOnlySession`).
 
-## Features
-
-✅ **Vollständiger Workspace-Export**
-- Exportiert alle Projekte und Tasks
-- Respektiert Asana Free Tier API-Rate-Limits
-- Inkrementelle Synchronisation (nur geaenderte Tasks werden aktualisiert)
-- Konflikt-Handling bei lokalen Aenderungen (overwrite/skip/copy)
-
-✅ **Strukturierte Markdown-Dateien**
-- Jeder Task erhält eine eigene `.md`-Datei
-- Obsidian-native Format mit vollständigen Metadaten
-- Lesbare Metadata-Sektion statt YAML Frontmatter
-- Unterstützung für Custom Fields
-- Chronologisch sortierte Kommentare (Stories)
-- Eingebettete, kollapsierbare Subtasks
-
-✅ **Vault-Enhancements**
-- Smart Tagging (#active, #priority, #client, …)
-- Relationship Graph (Wikilinks zwischen verwandten Items)
-- Zettelkasten Hub für Wissensquellen
-- Client Hub mit Profilen & Outcome-Tracking
-- Persönliches Dashboard & Such-Tools
-
-✅ **Git-Ready**
-- Automatische `.gitignore` für Medienformate
-- State-Tracking für reproduzierbare Läufe
-
-## Projektstruktur
-
-```
-project-root/
-├── asana_obsidian_exporter.py   # Entry point (Export)
-├── enhance_vault.py             # Entry point (Enhancement)
-├── verify_setup.py              # Verbindungstest
-├── requirements.txt
-│
-├── src/                         # Alle Quellcode-Module
-│   ├── config.py                # Konstanten & ExporterSettings
-│   ├── api/
-│   │   └── client.py            # AsanaApiClient (HTTP-Schicht)
-│   ├── export/
-│   │   ├── state.py             # ExportState (inkrementelle Backups)
-│   │   ├── formatter.py         # MarkdownFormatter (stateless)
-│   │   └── exporter.py          # AsanaExporter (Orchestrierung)
-│   ├── vault/
-│   │   ├── scanner.py           # VaultScanner (gemeinsames Parsing)
-│   │   ├── enhancer.py          # VaultEnhancer (alle Kategorien)
-│   │   └── cleanup.py           # VaultCleanup (Bereinigung)
-│   └── utils/
-│       ├── files.py             # sanitize_filename, safe_delete, …
-│       └── logging_config.py    # configure_logging()
-│
-└── tests/
-    ├── conftest.py              # Geteilte Fixtures & Hilfsfunktionen
-    ├── test_api_client.py
-    ├── test_formatter.py
-    ├── test_state.py
-    └── test_vault_scanner.py
-```
+Exportiert einen Asana-Workspace in einen Obsidian-Vault: eine Markdown-Datei pro Task mit Frontmatter, Kommentaren,
+Unteraufgaben und Anhängen, wiederholbar und inkrementell.
 
 ## Installation
 
-### 1. Asana Personal Access Token erstellen
-
-1. Melden Sie sich bei [Asana](https://app.asana.com) an
-2. Gehen Sie zu **Einstellungen → Sicherheit → Personal Access Token**
-3. Klicken Sie auf **Neuen Token generieren**
-4. Kopieren Sie den generierten Token (speichern Sie ihn sicher!)
-
-> **Hinweis:** Der Token hat die vollen Rechte deines Asana-Kontos. Der Schutz vor Änderungen liegt im Code (`ReadOnlySession`).
-
-### 2. Python Environment einrichten
+Benötigt Python 3.11 oder neuer.
 
 ```bash
 python3 -m venv venv
-source venv/bin/activate  # macOS/Linux
+source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+### Asana Personal Access Token erstellen
+
+1. Bei [Asana](https://app.asana.com) anmelden
+2. **Einstellungen → Sicherheit → Personal Access Token** (Developer Console)
+3. **Neuen Token generieren** und sicher speichern
+4. In `.env` eintragen (siehe `.env.example`): `ASANA_TOKEN=…`
+
+> **Hinweis:** Der Token hat die vollen Rechte deines Asana-Kontos. Der Schutz vor Änderungen liegt im Code (`ReadOnlySession`).
+
 ## Verwendung
 
-### Export
+Alles läuft über `python3 -m src.cli <befehl>`. `--vault` kann entfallen, wenn `OBSIDIAN_VAULT_PATH` gesetzt ist.
+
+| Befehl | Zweck | Kurzform |
+|---|---|---|
+| `verify` | Einrichtung und API-Zugriff prüfen | `python3 verify_setup.py` |
+| `export` | Aus Asana exportieren | `python3 asana_obsidian_exporter.py` |
+| `enhance` | Vault anreichern | `python3 enhance_vault.py` |
+| `report` | Letzten Export-Bericht anzeigen | – |
 
 ```bash
-# Mit Token als Argument
-python3 asana_obsidian_exporter.py \
-  --token YOUR_ASANA_TOKEN \
-  --vault ~/Obsidian/AsanaExport
-
-# Mit .env Datei (empfohlen)
-# .env anlegen: ASANA_TOKEN=your_token
-python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport
-
-# Debug-Modus
-python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport --debug
-
-# Konflikt-Handling bei lokalen Aenderungen
-python3 asana_obsidian_exporter.py \
-  --vault ~/Obsidian/AsanaExport \
-  --conflict-policy overwrite  # overwrite | skip | copy
+python3 -m src.cli verify --vault ~/Obsidian/Asana
+python3 -m src.cli export --vault ~/Obsidian/Asana --dry-run   # nur zeigen, nichts schreiben
+python3 -m src.cli export --vault ~/Obsidian/Asana
+python3 -m src.cli export --vault ~/Obsidian/Asana --enhance
 ```
 
-### Vault Enhancement
+### Optionen von `export`
 
-Hinweis: Enhancements laufen **nach** der Synchronisation und veraendern
-die lokal exportierten Dateien fuer eine bessere Obsidian-Nutzung.
+| Option | Wirkung |
+|---|---|
+| `--dry-run` | Liest aus Asana, schreibt nichts; listet „neu“, „würde aktualisiert“, „würde archiviert“ |
+| `--project NAME` | Nur dieses Projekt |
+| `--workspace NAME\|GID` | Pflicht, wenn du mehrere Workspaces hast |
+| `--include-completed`, `--completed-days N` | Erledigte Tasks aufnehmen (alle bzw. der letzten N Tage) |
+| `--include-archived` | Archivierte Projekte nach `_Archive/Projects/` exportieren |
+| `--include-history` | Asana-Verlauf als eingeklappten Block |
+| `--subtask-depth N` | Eingebettete Unteraufgaben-Ebenen (Standard 2) |
+| `--conflict-policy overwrite\|skip\|copy` | Umgang mit lokal bearbeiteten Dateien (Standard `overwrite`) |
+| `--apply-archive` | In Asana Entferntes wirklich ins Archiv verschieben |
+| `--archive-completed` | Zusätzlich Erledigtes archivieren (mit `--apply-archive`) |
+| `--full-resync` | Alle Tasks neu schreiben, Dateien bleiben an ihrem Ort |
+| `--rebuild-state` | State aus den Dateien im Vault neu aufbauen |
+| `--no-frontmatter` | Kein YAML in Task-Dateien |
+| `--requests-per-minute N`, `--max-workers N` | Tempo (Standard 120 und 4) |
+| `--config PFAD` | Andere Konfigurationsdatei |
+| `--enhance` | Danach den Enhancer ausführen |
+| `--debug` | Ausführliches Log |
 
-Wenn kein `--vault`-Parameter gesetzt ist, nutzt `enhance_vault.py` zuerst `OBSIDIAN_VAULT_PATH` aus der `.env` und kompatibel auch `VAULT_PATH`.
+## Was im Vault landet
+
+```
+Vault/
+├── Projekt/
+│   ├── README.md                 # Beschreibung, Owner, letztes Status-Update
+│   ├── INDEX.md                  # offene Tasks nach Sektionen
+│   ├── Task.md
+│   └── attachments/
+├── _My Tasks/                    # eigene Tasks ohne Projekt
+├── _Archive/                     # Entferntes, Erledigtes, archivierte Projekte
+├── _Backups/                     # Sicherungen vor jedem Verschieben
+├── _Reports/                     # Export-Report.md, history/, logs/, Aktionsprotokolle
+├── .asana_export_state.json      # State (nicht löschen)
+├── .asana_export_summary.json
+└── .gitignore
+```
+
+Ein Task liegt als Datei in seinem ersten exportierten Projekt. In den weiteren Projekten steht eine kleine Referenzdatei
+mit Link dorthin. Alle Wikilinks sind vault-relativ.
+
+### Frontmatter und Abfragen
+
+Felder: `asana_gid`, `asana_url`, `type` (`task`/`reference`/`project`/`hub`), `status` (`open`/`completed`/`removed`),
+`project`, `section`, `assignee`, `due`, `start`, `created`, `modified`, `completed_at`, `asana_tags`, `custom_fields`,
+`tags`, `related`.
+
+Beispiele für das Plugin Dataview:
+
+```text
+TABLE due, assignee FROM "" WHERE type = "task" AND status = "open" AND due <= date(today) + dur(7 days) SORT due
+```
+
+```text
+TABLE project, section FROM "" WHERE type = "task" AND status = "open" AND assignee = null
+```
+
+### Eigene Notizen und lokale Änderungen
+
+Am Ende jeder Task-Datei steht „Eigene Notizen“. Was zwischen `<!-- user:start -->` und `<!-- user:end -->` steht, bleibt
+bei jedem Export erhalten. Der Enhancer schreibt nur zwischen die `enhancer`-Marker und in `tags` und `related`.
+
+Alle anderen Änderungen gelten als lokale Bearbeitung: `overwrite` ersetzt sie, `skip` lässt die Datei in Ruhe, `copy`
+behält das Original und schreibt den Asana-Stand nach `<Name> (Asana-Konflikt <Datum Zeit>).md`.
+
+Verschobene oder umbenannte Task-Dateien findet das Tool über die Asana-GID wieder.
+
+Aufbau einer Datei: [SUBTASK_FORMAT_EXAMPLE.md](SUBTASK_FORMAT_EXAMPLE.md).
+
+## Archiv-Logik
+
+Lokal wird nichts gelöscht, was du geschrieben hast. Ohne `--apply-archive` stehen die Kandidaten nur im Bericht.
+
+| In Asana | Ziel |
+|---|---|
+| Task gelöscht | `_Archive/Removed in Asana/<Projekt>/`, `status: removed` |
+| Task aus allen exportierten Projekten entfernt | `_Archive/Not in exported projects/<Projekt>/` |
+| Task nicht mehr in einem Zweitprojekt | Referenzdatei nach `_Archive/Removed in Asana/<Projekt>/` |
+| Task erledigt (mit `--archive-completed`) | `_Archive/Completed/<Projekt>/` |
+| Projekt archiviert oder gelöscht | Ordner nach `_Archive/Projects/` |
+
+Wechselt ein Task das Projekt, wandert seine Datei mit (außer du hast sie selbst woanders einsortiert). Taucht ein
+archivierter Task oder ein Projekt wieder auf, kommt es zurück. Projekte, deren Task-Liste nicht vollständig geladen
+werden konnte, werden nie ausgewertet.
+
+## Bericht, Fehler und Exit-Codes
+
+Nach jedem Lauf: `_Reports/Export-Report.md` (die letzten 10 unter `history/`) mit Zählern, Fehlern, Konfliktkopien und
+Archiv-Aktionen. Fehlgeschlagene Tasks werden beim nächsten Lauf erneut versucht.
+
+| Exit-Code | Bedeutung |
+|---|---|
+| 0 | ok |
+| 1 | teilweise fehlgeschlagen |
+| 2 | abgebrochen (z. B. Token ungültig, Konfiguration, anderer Lauf aktiv) |
+| 130 | unterbrochen (State ist gespeichert) |
+
+API-Verhalten: höchstens 120 Requests/Minute und 4 gleichzeitig, bis zu 6 Versuche bei 429, 5xx, Timeouts und
+Verbindungsfehlern. Pro neuem oder geändertem Task fallen mehrere Requests an (Details, Unteraufgaben, Kommentare,
+Anhänge); ein erster Export großer Workspaces dauert entsprechend lange.
+
+## Vault anreichern
 
 ```bash
-# Alle Kategorien
-python3 enhance_vault.py --vault ~/Obsidian/AsanaExport
-
-# Alle client-bezogenen Kategorien auf einmal
-python3 enhance_vault.py \
-  --vault ~/Obsidian/AsanaExport \
-  --client-categories
-
-# Hinweis: Dabei läuft `client_file_reorganization` zuerst, damit die Ordnerstruktur vor den anderen Client-Schritten angepasst wird.
-
-# Einzelne Kategorie
-python3 enhance_vault.py \
-  --vault ~/Obsidian/AsanaExport \
-  --category smart_tagging
-
+python3 -m src.cli enhance --vault ~/Obsidian/Asana --dry-run    # zeigt Diffs, schreibt nichts
+python3 -m src.cli enhance --vault ~/Obsidian/Asana
+python3 -m src.cli enhance --vault ~/Obsidian/Asana --category smart_tagging
+python3 -m src.cli enhance --vault ~/Obsidian/Asana --client-categories --apply
 ```
+
+Zwei Läufe hintereinander ergeben dieselben Dateien. Vorlagen und der Outcomes-Tracker werden nur einmal angelegt und
+danach nicht mehr überschrieben.
 
 ### Verfügbare Kategorien
 
@@ -139,7 +168,7 @@ python3 enhance_vault.py \
 
 #### Wissensbasis
 
-- `zettelkasten` - erstellt für `= Resources 4 Me` einen Wissens-Hub, der Ressourcen thematisch bündelt und verknüpft.
+- `zettelkasten` - erstellt für das Ressourcen-Projekt einen Wissens-Hub, der Ressourcen thematisch bündelt und verknüpft.
 - `coaching_methods` - baut aus Methodik-Notizen ein strukturiertes Handbuch mit den wichtigsten Coaching-Methoden.
 
 #### Client-Werkzeuge
@@ -147,129 +176,76 @@ python3 enhance_vault.py \
 - `client_hub` - erzeugt einen zentralen Client-Hub mit Profilseiten und verlinkten Ressourcen pro Klient.
 - `client_outcomes` - legt eine Vorlage bzw. Übersicht an, um Fortschritte, Status und Ergebnisse pro Client zu dokumentieren.
 - `client_templates` - erstellt wiederverwendbare Vorlagen für neue Client-Projekte, z. B. für Onboarding, Erstgespräch und Follow-ups.
-- `client_file_reorganization` - verschiebt allgemeine Dateien aus `Clients/` in passende Kundenordner, wenn sie eindeutig zugeordnet werden können.
+- `client_file_reorganization` - verschiebt allgemeine Dateien aus dem Client-Projekt in passende Kundenordner. Nur mit `--category` oder `--client-categories`; wirklich verschoben wird erst mit `--apply`.
 
 #### Produktivität & Entdeckung
 
-- `personal_dashboard` - erzeugt ein persönliches Dashboard mit Überblick über aktive Aufgaben, Prioritäten, Clients und Quick Links.
+- `personal_dashboard` - erzeugt ein persönliches Dashboard mit Überblick über aktive Aufgaben, Clients, Quick Links und Dataview-Abfragen für Fälliges.
 - `search_discovery` - erstellt Such- und Entdeckungswerkzeuge, um Inhalte über Facetten, Zufall und Suchhilfen schneller zu finden.
 ```
 
-### Tests ausführen
+## Konfigurationsdatei
+
+Optional `<Vault>/.asana2obsidian.toml` (oder `--config`). Sie legt fest, welche Projekte als aktiv, Client-, Methoden-,
+Lern- und Ressourcen-Projekte gelten, dazu die Schwellwerte für verwandte Einträge. Vorlage mit allen Standardwerten:
+[docs/asana2obsidian.example.toml](docs/asana2obsidian.example.toml).
+
+## Regelmäßige Läufe (macOS)
+
+1. [docs/launchd/de.example.asana2obsidian.plist](docs/launchd/de.example.asana2obsidian.plist) nach
+   `~/Library/LaunchAgents/` kopieren und die Pfade anpassen.
+2. `launchctl load ~/Library/LaunchAgents/de.example.asana2obsidian.plist`
+
+Logs liegen unter `<Vault>/_Reports/logs/` (die letzten 20). Die Datei `.asana_export.lock` verhindert, dass zwei Exporte
+gleichzeitig laufen; ein verwaistes Lock wird automatisch übernommen.
+
+## Entwicklung
 
 ```bash
-python3 -m pytest tests/ -v
+python3 -m pytest tests/ -q     # 229 Tests, ausschließlich gegen eine Fake-API
 ```
 
-## Ausgabestruktur
-
 ```
-AsanaExport/
-├── .asana_export_state.json          # Inkrementalbackup-State
-├── .gitignore                         # Git-Filter für Medien
-├── Projekt 1/
-│   ├── README.md                      # Projektübersicht
-│   ├── INDEX.md                       # Task-Liste nach Sektionen
-│   ├── Task 1 - Titel.md              # Task mit Metadaten + Stories
-│   └── attachments/
-│       └── dokument.pdf
-└── ...
+src/
+├── cli.py              # Kommandozeile
+├── config.py           # Konstanten, ExporterSettings, VaultConfig
+├── verify.py           # Prüfungen vor dem Export
+├── api/                # client.py (HTTP, read-only), rate_limiter.py
+├── export/             # exporter, archiver, writer, run, state, gid_index,
+│                       # formatter, frontmatter, zones, lock
+├── vault/              # scanner, enhancer, cleanup, safety
+└── utils/              # files, logging_config
+tests/                  # inkl. fakes/fake_asana.py
 ```
 
-## Inkrementelle Backups
-
-Das Skript speichert den Export-State in `.asana_export_state.json`:
-
-- Bereits exportierte Tasks werden übersprungen
-- Bereits heruntergeladene Anhänge werden nicht neu heruntergeladen
-
-```bash
-# Alle Tasks neu schreiben (Dateien bleiben an ihrem Ort)
-python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport --full-resync
-
-# State aus den Dateien im Vault neu aufbauen (bei beschädigter State-Datei)
-python3 asana_obsidian_exporter.py --vault ~/Obsidian/AsanaExport --rebuild-state
-```
-
-Die State-Datei bitte nicht löschen. Verschobene oder umbenannte Task-Dateien findet das Tool über die Asana-GID wieder.
-Pro Vault läuft immer nur ein Export (`.asana_export.lock`). Logs liegen unter `_Reports/logs/` (die letzten 20).
-
-Bei `--conflict-policy copy` bleibt das Original erhalten; der Asana-Stand landet in
-`<Name> (Asana-Konflikt <Datum Zeit>).md`.
-
-## Lokale Aufräum-Aktionen
-
-Aktionen, die Dateien verschieben, ändern oder löschen, sind standardmäßig Probeläufe. Für den Enhancer verschiebt erst
-`python3 enhance_vault.py --category client_file_reorganization --apply` wirklich. Jede echte Aktion wird vorher nach
-`_Backups/<Zeitstempel>/` gesichert und in `_Reports/vault-aktionen-<Zeitstempel>.md` protokolliert.
-
-## Frontmatter und Abfragen
-
-Jede Task-Datei beginnt mit YAML-Frontmatter: `asana_gid`, `asana_url`, `type`, `status` (`open`/`completed`), `project`,
-`section`, `assignee`, `due`, `start`, `created`, `modified`, `completed_at`, `asana_tags`, `custom_fields`, `tags`, `related`.
-Mit `--no-frontmatter` entfällt es in den Task-Dateien.
-
-Beispiele für das Obsidian-Plugin Dataview:
-
-```text
-TABLE due, assignee FROM "" WHERE type = "task" AND status = "open" AND due <= date(today) + dur(7 days) SORT due
-```
-
-```text
-TABLE project, section FROM "" WHERE type = "task" AND status = "open" AND assignee = null
-```
-
-### Eigene Notizen
-
-Am Ende jeder Task-Datei steht der Abschnitt „Eigene Notizen“. Was zwischen `<!-- user:start -->` und `<!-- user:end -->`
-steht, bleibt bei jedem Export erhalten. Der Enhancer schreibt nur zwischen die `enhancer`-Marker und in die Felder
-`tags` und `related`. Alle anderen Änderungen gelten als lokale Bearbeitung (`--conflict-policy`).
-
-## API-Rate-Limiting
-
-- **Globales Limit**: 120 Requests/Minute über alle Threads, höchstens 4 gleichzeitig (`--requests-per-minute`)
-- **Retries**: bis zu 6 Versuche bei 429, 5xx, Timeouts und Verbindungsfehlern (`Retry-After` wird beachtet)
-- **Exit-Codes**: 0 = ok, 1 = teilweise fehlgeschlagen, 2 = abgebrochen, 130 = unterbrochen; Details in `.asana_export_summary.json`
-- **Pagination**: Batch-Abruf mit max. 100 Items pro Request
-- **Timeout-Handling**: 30s Timeout pro Request
-
-## Architektur-Hinweise
-
-| Schicht | Klasse | Verantwortlichkeit |
-|---------|--------|-------------------|
-| HTTP | `AsanaApiClient` | Rate-Limiting, Pagination, Fehlerbehandlung |
-| State | `ExportState` | Persistenz inkrementeller Backup-State |
-| Format | `MarkdownFormatter` | Stateless: Input-Dict → Markdown-String |
-| Export | `AsanaExporter` | Orchestrierung aller Schichten |
-| Scan | `VaultScanner` | Gemeinsames Vault-Parsing |
-| Enhance | `VaultEnhancer` | Post-Export-Anreicherung |
-| Cleanup | `VaultCleanup` | Bereinigung (dry_run=True Standard) |
-
-**Dependency-Reihenfolge** (keine zirkulären Importe):
-`utils` ← `config` ← `api` ← `export` ← `vault`
+Pläne und Regeln für KI-Agenten: [docs/plans/](docs/plans/README.md).
 
 ## Fehlerbehebung
 
-### "Failed to authenticate"
-- Token überprüfen: `echo $ASANA_TOKEN`
-- Token-Gültigkeit auf asana.com prüfen
-
-### "No projects found"
-- Asana-Account hat keine Projekte
-- Token hat keine Projektlese-Berechtigung
-
-### API Timeouts
-- `--requests-per-minute` verringern
-- Internetverbindung prüfen
+- **401 / „Invalid token“**: Token prüfen (`python3 -m src.cli verify`).
+- **„Choose one workspace“**: `--workspace` angeben; die Liste steht in der Meldung.
+- **„This vault belongs to workspace …“**: Pro Workspace einen eigenen Vault verwenden.
+- **„State-Datei beschädigt“**: `--rebuild-state`.
+- **Viele 429 oder Timeouts**: `--requests-per-minute` verringern.
 
 ## Sicherheitshinweise
 
 - Das Tool greift auf Asana ausschließlich lesend zu. Schreibende Anfragen werden im Code blockiert (`ReadOnlySession`).
-- Speichern Sie Tokens nicht im Git-Repository
-- Verwenden Sie `.env` (in `.gitignore` enthalten)
-- `VaultCleanup`-Methoden löschen standardmäßig nichts (`dry_run=True`)
+- Token nicht ins Git-Repository; `.env` steht in `.gitignore`.
+- Der Token wird nur an `https://app.asana.com` gesendet, nicht an Datei-Speicher.
+- Verschiebende und löschende Aktionen sind standardmäßig Probeläufe und sichern vorher nach `_Backups/`.
+- Task-Dateien enthalten alle Asana-Inhalte inklusive E-Mail-Adressen. Den Vault entsprechend schützen.
 
 ## Changelog
+
+### v3.0.0 (2026-11-29)
+- Asana ausschließlich lesend; Schreibfunktionen entfernt
+- Zuverlässiger Export: Retries, atomarer State, keine Duplikate, keine still fehlenden Daten
+- YAML-Frontmatter, geschützte Notiz-Bereiche, korrekte vault-relative Links
+- Archiv für Gelöschtes und Verschobenes, Lauf-Bericht, Probelauf
+- Einheitliche Kommandozeile, Konfigurationsdatei
+- Mehr Daten: eigene Tasks ohne Projekt, archivierte Projekte, Status-Updates, Verlauf
+- Enhancer wiederholbar, mit besserer Ähnlichkeit
 
 ### v2.0.0 (2026-03)
 - Vollständige Refaktorierung in `src/`-Package-Struktur

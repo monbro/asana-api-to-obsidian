@@ -6,12 +6,13 @@ Asana REST API client.
 
 Pure HTTP layer: knows nothing about markdown formatting, vault paths, or
 export orchestration.  Failures raise ``AsanaApiError`` (``AsanaAuthError`` for
-401/403 from Asana), so that missing data is never mistaken for empty data.
+401 from Asana), so that missing data is never mistaken for empty data.
 
 All requests share one ``RateLimiter``.  Transient errors (429, 5xx, timeouts,
 connection errors) are retried.
 """
 
+import filecmp
 import logging
 import os
 import random
@@ -55,6 +56,18 @@ class AsanaWriteBlockedError(RuntimeError):
     """Raised when code tries to send anything other than a read request."""
 
 
+def story_kind(story: Dict) -> Optional[str]:
+    """Return ``"comment"``, ``"attachment_added"`` or ``None`` (other history).
+
+    Attachment events are system stories identified by ``resource_subtype``.
+    """
+    if story.get("type") == "comment" or story.get("resource_subtype") == "comment_added":
+        return "comment"
+    if "attachment_added" in (story.get("resource_subtype"), story.get("type")):
+        return "attachment_added"
+    return None
+
+
 def _ensure_read_only(method: str) -> None:
     if method.upper() not in ALLOWED_HTTP_METHODS:
         raise AsanaWriteBlockedError(
@@ -74,7 +87,7 @@ class AsanaApiError(RuntimeError):
 
 
 class AsanaAuthError(AsanaApiError):
-    """Asana rejected the token (401/403). The whole run should stop."""
+    """Asana rejected the token (401). The whole run should stop."""
 
 
 class ReadOnlySession(requests.Session):
@@ -189,7 +202,7 @@ class AsanaApiClient:
         because download URLs carry signatures.
 
         Raises:
-            AsanaAuthError: 401/403 from Asana itself.
+            AsanaAuthError: 401 from Asana itself.
             AsanaApiError:  Any other final failure.
         """
         attempt = 0
@@ -251,8 +264,8 @@ class AsanaApiClient:
                 pass
         message = f"{label}: {detail}"
         logger.error("API request failed: %s", message)
-        # A 403 from third-party file storage says nothing about the token
-        is_auth = status in (401, 403) and session is self._session
+        # 403 concerns a single resource; third-party storage says nothing
+        is_auth = status == 401 and session is self._session
         error = AsanaAuthError if is_auth else AsanaApiError
         raise error(message, label, status if isinstance(status, int) else None)
 
@@ -346,26 +359,28 @@ class AsanaApiClient:
         """Return the authenticated user object."""
         return self._get_data("users/me")
 
+    def get_workspaces(self) -> List[Dict]:
+        """Return the workspaces of the authenticated user."""
+        return self.get_user_info().get("workspaces") or []
+
+    def use_workspace(self, workspace_id: str) -> None:
+        self._workspace_id = workspace_id
+
     def get_workspace_id(self) -> Optional[str]:
-        """Return the first workspace GID for the authenticated user.
+        """Return the selected workspace GID (default: the first one).
 
         The result is cached after the first successful call.
         """
-        if self._workspace_id:
-            return self._workspace_id
-        user = self.get_user_info()
-        if user.get("workspaces"):
-            self._workspace_id = user["workspaces"][0].get("gid")
-            logger.debug(
-                "Using workspace: %s (%s)",
-                user["workspaces"][0].get("name"),
-                self._workspace_id,
-            )
+        if not self._workspace_id:
+            workspaces = self.get_workspaces()
+            if workspaces:
+                self._workspace_id = workspaces[0].get("gid")
+                logger.debug("Using workspace: %s", workspaces[0].get("name"))
         return self._workspace_id
 
-    def get_projects(self) -> List[Dict]:
-        """Return all non-archived projects in the workspace."""
-        logger.info("Fetching all projects...")
+    def get_projects(self, archived: bool = False) -> List[Dict]:
+        """Return the archived or the non-archived projects of the workspace."""
+        logger.info("Fetching %sprojects...", "archived " if archived else "all ")
         workspace_id = self.get_workspace_id()
         if not workspace_id:
             raise AsanaApiError("Could not determine workspace ID.", "users/me")
@@ -373,12 +388,32 @@ class AsanaApiClient:
             "projects",
             {
                 "workspace": workspace_id,
-                "archived": "false",
-                "opt_fields": "name,description,created_at,modified_at,members.name",
+                "archived": "true" if archived else "false",
+                "opt_fields": "name,notes,created_at,modified_at,owner.name,members.name",
             },
         )
         logger.info("Found %d projects.", len(projects))
         return projects
+
+    def get_status_updates(self, project_id: str) -> List[Dict]:
+        """Return the status updates of a project."""
+        return self._get_paginated(
+            "status_updates",
+            {
+                "parent": project_id,
+                "opt_fields": "title,text,status_type,created_at,created_by.name",
+            },
+        )
+
+    def get_my_tasks(self) -> List[Dict]:
+        """Return the tasks in the user's "My Tasks" list."""
+        task_list = self._get_data(
+            "users/me/user_task_list", {"workspace": self.get_workspace_id()}
+        )
+        return self._get_paginated(
+            f"user_task_lists/{task_list['gid']}/tasks",
+            {"opt_fields": TASK_OPT_FIELDS},
+        )
 
     def get_project_tasks(self, project_id: str) -> List[Dict]:
         """Return all tasks (with full opt_fields) for *project_id*."""
@@ -396,13 +431,23 @@ class AsanaApiClient:
                 return None
             raise
 
-    def get_task_stories(self, task_id: str) -> List[Dict]:
-        """Return comments and attachment-added events for *task_id*."""
+    def get_task_stories(
+        self, task_id: str, include_history: bool = False
+    ) -> List[Dict]:
+        """Return comments and attachment events, optionally all other stories."""
         stories = self._get_paginated(
             f"tasks/{task_id}/stories",
             {"opt_fields": STORY_OPT_FIELDS},
         )
-        return [s for s in stories if s.get("type") in ("comment", "attachment_added")]
+        if include_history:
+            return stories
+        return [s for s in stories if story_kind(s)]
+
+    def get_task_attachments(self, task_id: str) -> List[Dict]:
+        """Return the attachments of a task (they are no field of the task)."""
+        return self._get_paginated(
+            "attachments", {"parent": task_id, "opt_fields": "name"}
+        )
 
     def get_task_subtasks(self, task_id: str) -> List[Dict]:
         """Return direct subtasks of *task_id*."""
@@ -483,6 +528,9 @@ class AsanaApiClient:
                 raise AsanaApiError(
                     f"{label}: got {actual} of {expected} bytes", label
                 )
+            existing = self._identical_file(attachments_folder / filename, part)
+            if existing:
+                return existing  # e.g. after the state was rebuilt
             os.replace(part, file_path)
         except (OSError, requests.exceptions.RequestException) as exc:
             raise AsanaApiError(f"{label}: {type(exc).__name__}", label) from exc
@@ -492,6 +540,17 @@ class AsanaApiClient:
 
         logger.info("Downloaded: %s (%d bytes)", filename, actual)
         return file_path
+
+    @staticmethod
+    def _identical_file(wanted: Path, part: Path) -> Optional[Path]:
+        """Return an already downloaded file with the same name and content."""
+        candidate, counter = wanted, 0
+        while candidate.is_file():
+            if filecmp.cmp(candidate, part, shallow=False):
+                return candidate
+            counter += 1
+            candidate = wanted.with_name(f"{wanted.stem}_{counter}{wanted.suffix}")
+        return None
 
     def _resolve_filename(self, filename: str, attachment_id: str, url: str) -> str:
         """Determine a filename for an attachment, using URL or Content-Type as fallback."""

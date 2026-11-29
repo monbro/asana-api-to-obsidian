@@ -1,15 +1,16 @@
 """
 Export orchestration: coordinates the API client, state manager, and formatter.
 
-``AsanaExporter`` is responsible only for the high-level workflow:
-- verifying auth
-- iterating projects and tasks
-- pre-fetching all data that the formatter needs
-- writing files to disk
-- updating export state
+A run has four phases:
 
-It does **not** contain any markdown string-building logic (→ formatter)
-or HTTP code (→ api client).
+1. load the task lists of all projects (nothing is written for a project whose
+   list is incomplete),
+2. export every task into its primary project,
+3. archive what disappeared from Asana,
+4. write reference files, ``README.md``, ``INDEX.md`` and the report.
+
+Markdown is built by the formatter, HTTP lives in the API client, and every
+change to the vault goes through ``VaultWriter``.
 """
 
 import json
@@ -17,848 +18,52 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from src.api.client import AsanaApiClient, AsanaApiError, AsanaAuthError
-from src.config import ExporterSettings, SUBTASK_FETCH_DEPTH
+from src.api.client import (
+    AsanaApiClient,
+    AsanaApiError,
+    AsanaAuthError,
+    story_kind,
+)
+from src.config import (
+    ARCHIVE_DIR,
+    MY_TASKS_FOLDER,
+    MY_TASKS_GID,
+    SKIP_DIRS,
+    ExporterSettings,
+)
+from src.export.archiver import (
+    ARCHIVE_FOLDERS,
+    COMPLETED,
+    Archiver,
+    move_project_folder,
+)
 from src.export.formatter import MarkdownFormatter
+from src.export.frontmatter import parse_frontmatter
 from src.export.gid_index import GidIndex
+from src.export.run import ExportResult, Project, RunLog
 from src.export.state import ExportState
+from src.export.writer import VaultWriter
 from src.export.zones import hashable_text, merge_preserved
-from src.utils.files import PathAllocator, content_hash, sanitize_filename
+from src.utils.files import (
+    PathAllocator,
+    content_hash,
+    safe_delete,
+    sanitize_filename,
+)
 
 logger = logging.getLogger(__name__)
 
+__all__ = ["AsanaExporter", "ExportResult"]
 
-class ExportResult(Enum):
-    """Outcome of one export run."""
+_REPORT_HISTORY = 10
+_PROGRESS_EVERY = 25
+# The plan tier or permissions may not offer status updates
+_STATUS_UNAVAILABLE = (402, 403, 404)
 
-    OK = "ok"
-    PARTIAL = "partial"
-    FATAL = "fatal"
-    INTERRUPTED = "interrupted"
-
-
-class AsanaExporter:
-    """Orchestrates a full Asana workspace export to an Obsidian vault.
-
-    Dependencies are injected so each layer can be tested independently.
-
-    Usage::
-
-        from pathlib import Path
-        from src.config import ExporterSettings
-        from src.export.exporter import AsanaExporter
-
-        settings = ExporterSettings(token="...", vault_path=Path("./vault"))
-        exporter = AsanaExporter(settings)
-        exporter.export_workspace()
-    """
-
-    def __init__(self, settings: ExporterSettings) -> None:
-        self.settings = settings
-        self.vault_path: Path = settings.vault_path
-        self.api = AsanaApiClient(settings.token, settings.requests_per_minute)
-        self.state = ExportState(settings.vault_path, load=not settings.rebuild_state)
-        self.paths = PathAllocator()
-        self.gid_index = GidIndex(settings.vault_path)
-        self.formatter = MarkdownFormatter()
-        self.vault_path.mkdir(parents=True, exist_ok=True)
-        self._stats = self._init_stats()
-        self._stats_lock = threading.Lock()
-        self._failures: List[Dict[str, str]] = []
-        # One lock per attachment: different files download in parallel
-        self._attachment_locks: Dict[str, threading.Lock] = {}
-        self._conflicts: List[Dict[str, str]] = []
-        self._run_started_at: Optional[datetime] = None
-        logger.info("Initialized exporter for vault at: %s", self.vault_path)
-
-    # ------------------------------------------------------------------
-    # Public entry point
-    # ------------------------------------------------------------------
-
-    def export_workspace(self) -> ExportResult:
-        """Export the entire Asana workspace to the vault.
-
-        Returns:
-            ``OK``, ``PARTIAL`` (some items failed), ``FATAL`` (run aborted)
-            or ``INTERRUPTED``.
-        """
-        logger.info("=" * 60)
-        logger.info("Starting Asana to Obsidian Export")
-        logger.info("=" * 60)
-
-        self._stats = self._init_stats()
-        self._failures = []
-        self._conflicts = []
-        self._run_started_at = datetime.now(timezone.utc)
-        exported_count = 0
-        result = ExportResult.OK
-        try:
-            user = self.api.get_user_info()
-            logger.info("Authenticated as: %s", user.get("name", "Unknown"))
-            self._create_gitignore()
-            self.gid_index = GidIndex(self.vault_path)
-            if self.settings.rebuild_state:
-                self._rebuild_state()
-
-            projects = self._get_projects_to_export()
-            if projects is None:
-                result = ExportResult.FATAL
-            elif not projects:
-                logger.warning("No projects found.")
-            for project in projects or []:
-                if self._export_one_project(project):
-                    exported_count += 1
-        except KeyboardInterrupt:
-            logger.warning("Interrupted. Saving state.")
-            result = ExportResult.INTERRUPTED
-        except (AsanaApiError, OSError) as exc:
-            logger.error("Export aborted: %s", exc)
-            result = ExportResult.FATAL
-        finally:
-            try:
-                self.state.update_last_run()
-                if result is ExportResult.OK:
-                    self.state.update_last_sync()
-                self.state.save()
-            except OSError as exc:
-                logger.error("Could not save state file: %s", exc)
-                result = ExportResult.FATAL
-
-        if result is ExportResult.OK and self._failures:
-            result = ExportResult.PARTIAL
-        self._finalize_export(exported_count, result)
-        return result
-
-    def _rebuild_state(self) -> None:
-        """Fill the empty state from the files already in the vault.
-
-        Hashes and timestamps stay empty, so every task is rewritten where it is.
-        """
-        for task_id, path in self.gid_index.tasks.items():
-            self.state.set_task_path(task_id, self._to_relative(path))
-        for ref, path in self.gid_index.references.items():
-            self.state.set_reference_path(
-                ref.task_gid, ref.project_gid, self._to_relative(path)
-            )
-        self.state.save()
-        logger.info("Rebuilt state: %d tasks found.", len(self.gid_index.tasks))
-
-    def _to_relative(self, path: Path) -> str:
-        return path.relative_to(self.vault_path).as_posix()
-
-    # ------------------------------------------------------------------
-    # Project-level export
-    # ------------------------------------------------------------------
-
-    def export_project(self, project: Dict) -> None:
-        """Export all root tasks from *project* and create INDEX.md.
-
-        Args:
-            project: Project dict from Asana API.
-
-        Raises:
-            AsanaApiError: If the task list or sections cannot be loaded.  In
-                that case no project files are written.
-        """
-        project_id, project_name = self._get_project_identity(project)
-        logger.info("Exporting project: %s", project_name)
-
-        # Load everything first so that partial data never replaces good files
-        tasks = self.api.get_project_tasks(project_id)
-        sections = self.api.get_project_sections(project_id)
-        logger.info("Found %d tasks in %s.", len(tasks), project_name)
-
-        project_folder = self._ensure_project_folder(project_name)
-        success_count = self._export_project_tasks(
-            tasks,
-            project_id,
-            project_name,
-            project_folder,
-        )
-        self._write_project_readme(project, project_folder)
-        self._write_project_index(project_name, tasks, sections, project_folder)
-        self._log_project_summary(project_name, tasks, success_count)
-
-    def _export_one_project(self, project: Dict) -> bool:
-        project_id, project_name = self._get_project_identity(project)
-        try:
-            self.export_project(project)
-        except AsanaAuthError:
-            raise
-        except Exception as exc:
-            logger.error("Failed to export project %s: %s", project_name, exc)
-            self._increment_stat("projects_failed")
-            self._record_failure(project_id, project_name, project_name, "project", exc)
-            return False
-        self.state.save()
-        return True
-
-    def _record_failure(
-        self, gid: str, name: str, project: str, stage: str, error: Exception
-    ) -> None:
-        with self._stats_lock:
-            self._failures.append(
-                {
-                    "gid": gid,
-                    "name": name,
-                    "project": project,
-                    "stage": stage,
-                    "error": str(error),
-                }
-            )
-
-    # ------------------------------------------------------------------
-    # Task-level export
-    # ------------------------------------------------------------------
-
-    def export_task(
-        self,
-        task: Dict,
-        project_name: str,
-        project_folder: Path,
-    ) -> bool:
-        """Export a single root task to a markdown file.
-
-        Fetches full task details, pre-fetches subtasks and stories, downloads
-        attachments, then delegates formatting to ``MarkdownFormatter``.
-
-        Args:
-            task:           Lightweight task dict from ``get_project_tasks()``.
-            project_name:   Human-readable project name.
-            project_folder: Directory to write the markdown file in.
-
-        Returns:
-            ``True`` on success.  Failures are recorded for the summary.
-
-        Raises:
-            AsanaAuthError: If Asana rejects the token.
-        """
-        task_id = task.get("gid")
-
-        if task.get("parent"):
-            return True  # Subtasks are embedded in the parent
-
-        record = self.state.get_task_record(task_id)
-        # The completed filter only keeps new tasks out; exported ones stay current
-        if not record and not self._should_include_completed(task):
-            logger.debug(
-                "Skipping completed task %s – %s.", task_id, task.get("name")
-            )
-            self._increment_stat("tasks_skipped_completed")
-            return True
-
-        stage = "task_details"
-        try:
-            stage = "write"
-            file_path = self._resolve_task_path(task_id, record)
-            # The task list already has modified_at: no detail request needed
-            if file_path and not self._should_update_remote(
-                record, task.get("modified_at")
-            ):
-                return self._skip_unchanged(task_id)
-
-            stage = "task_details"
-            full_task = self.api.get_task_details(task_id)
-            if not full_task:
-                raise AsanaApiError("task no longer exists", f"tasks/{task_id}", 404)
-            remote_modified_at = full_task.get("modified_at")
-            if file_path and not self._should_update_remote(record, remote_modified_at):
-                return self._skip_unchanged(task_id)
-
-            stage = "write"
-            existing_path = file_path
-            file_path, should_skip = self._handle_conflicts(task, file_path, record)
-            if should_skip:
-                self._increment_stat("tasks_skipped_conflict")
-                return True
-
-            stage = "subtasks"
-            subtasks, level1, nested = self._collect_subtasks(task_id)
-            stage = "stories"
-            stories = self._collect_stories(task_id)
-            stage = "attachment"
-            errors: List[AsanaApiError] = []
-            downloaded = self._download_task_attachments(
-                full_task, project_folder, errors
-            )
-            subtask_attachments = self._download_subtask_attachments(
-                subtasks, project_folder, errors
-            )
-
-            stage = "write"
-            markdown = self._build_task_markdown(
-                full_task,
-                project_name,
-                downloaded,
-                level1,
-                nested,
-                stories,
-                subtask_attachments,
-            )
-
-            if file_path is None:
-                file_path = self._default_path(task, project_folder)
-
-            markdown = self._keep_local_parts(markdown, existing_path)
-            self._write_task_markdown(file_path, markdown)
-
-            is_new = record is None
-            # Without a remote timestamp the next run exports the task again
-            exported_modified_at = None if errors else remote_modified_at
-            if existing_path and file_path != existing_path:
-                self._record_conflict(
-                    task_id, record, existing_path, file_path, exported_modified_at
-                )
-            else:
-                self.state.mark_task_exported(
-                    task_id,
-                    self._to_relative(file_path),
-                    asana_modified_at=exported_modified_at,
-                    content_hash=content_hash(hashable_text(markdown)),
-                )
-            self._increment_stat("tasks_new" if is_new else "tasks_updated")
-            if errors:
-                self._increment_stat("tasks_failed")
-                for error in errors:
-                    self._record_failure(
-                        task_id, task.get("name", ""), project_name, "attachment", error
-                    )
-                return False
-            logger.info("Exported task: %s", task.get("name", "Untitled"))
-            return True
-
-        except AsanaAuthError:
-            raise
-        except Exception as exc:
-            logger.error("Failed to export task %s (%s): %s", task_id, stage, exc)
-            self._increment_stat("tasks_failed")
-            self._record_failure(
-                task_id, task.get("name", ""), project_name, stage, exc
-            )
-            return False
-
-    def _record_conflict(
-        self,
-        task_id: str,
-        record: Dict,
-        original: Path,
-        copy: Path,
-        modified_at: Optional[str],
-    ) -> None:
-        """Keep tracking the original; remember that this version was copied."""
-        self.state.mark_task_exported(
-            task_id,
-            self._to_relative(original),
-            asana_modified_at=modified_at,
-            content_hash=record.get("content_hash"),
-        )
-        conflict = {
-            "task_gid": task_id,
-            "file": self._to_relative(original),
-            "copy": self._to_relative(copy),
-            "at": datetime.now().isoformat(timespec="seconds"),
-        }
-        self.state.add_conflict(conflict)
-        with self._stats_lock:
-            self._conflicts.append(conflict)
-
-    def _skip_unchanged(self, task_id: str) -> bool:
-        logger.debug("Task %s unchanged, skipping.", task_id)
-        self._increment_stat("tasks_unchanged")
-        return True
-
-    def _get_projects_to_export(self) -> Optional[List[Dict]]:
-        """Return the projects to export, ``None`` if the filter matches none."""
-        projects = self.api.get_projects()
-
-        if self.settings.project_filter:
-            needle = self.settings.project_filter.lower()
-            filtered = [p for p in projects if p.get("name", "").lower() == needle]
-            if not filtered:
-                logger.error(
-                    "No project found matching --project filter: %s",
-                    self.settings.project_filter,
-                )
-                return None
-            logger.info(
-                "Project filter active: exporting only '%s'.",
-                self.settings.project_filter,
-            )
-            return filtered
-
-        return projects
-
-    def _finalize_export(self, exported_count: int, result: ExportResult) -> None:
-        with self._stats_lock:
-            self._stats["projects_exported"] = exported_count
-        self._write_summary_json(result)
-
-        logger.info("=" * 60)
-        logger.info(
-            "Export complete! Exported %d projects in %s.",
-            exported_count,
-            self._format_run_duration(),
-        )
-        logger.info("Vault location: %s", self.vault_path)
-        self._log_diff_report()
-        logger.info("=" * 60)
-        logger.info(
-            "Result: %s (%d failures).", result.value.upper(), len(self._failures)
-        )
-
-    def _get_project_identity(self, project: Dict) -> Tuple[str, str]:
-        return project.get("gid"), project.get("name", "Untitled")
-
-    def _ensure_project_folder(self, project_name: str) -> Path:
-        project_folder = self.vault_path / sanitize_filename(project_name)
-        project_folder.mkdir(parents=True, exist_ok=True)
-        return project_folder
-
-    def _write_project_readme(self, project: Dict, project_folder: Path) -> None:
-        readme_content = self.formatter.format_project_readme(project)
-        (project_folder / "README.md").write_text(readme_content, encoding="utf-8")
-
-    def _export_project_tasks(
-        self,
-        tasks: List[Dict],
-        project_id: str,
-        project_name: str,
-        project_folder: Path,
-    ) -> int:
-        root_tasks = [t for t in tasks if not t.get("parent")]
-        success_count = 0
-
-        executor = ThreadPoolExecutor(max_workers=self.settings.max_workers)
-        try:
-            futures = [
-                executor.submit(
-                    self._export_project_task,
-                    task,
-                    project_id,
-                    project_name,
-                    project_folder,
-                )
-                for task in root_tasks
-            ]
-            for future in as_completed(futures):
-                if future.result():
-                    success_count += 1
-                self.state.save_if_due()
-        finally:
-            # On interrupt or abort: drop queued tasks, let running ones finish
-            executor.shutdown(wait=True, cancel_futures=True)
-
-        return success_count
-
-    def _export_project_task(
-        self,
-        task: Dict,
-        project_id: str,
-        project_name: str,
-        project_folder: Path,
-    ) -> bool:
-        task_projects = task.get("projects") or []
-        is_primary = True
-        if task_projects and not self.settings.project_filter:
-            is_primary = task_projects[0].get("gid") == project_id
-
-        if is_primary:
-            return self.export_task(task, project_name, project_folder)
-
-        try:
-            self._write_reference_file(task, project_id, project_name, project_folder)
-        except Exception as exc:
-            logger.error("Failed to create reference for task %s: %s", task.get("gid"), exc)
-            self._record_failure(
-                task.get("gid"), task.get("name", ""), project_name, "reference", exc
-            )
-            return False
-        self._increment_stat("reference_files")
-        return True
-
-    def _write_project_index(
-        self,
-        project_name: str,
-        tasks: List[Dict],
-        sections: List[Dict],
-        project_folder: Path,
-    ) -> None:
-        index_content = self.formatter.format_project_index(project_name, tasks, sections)
-        index_path = project_folder / "INDEX.md"
-        index_content = self._keep_local_parts(index_content, index_path)
-        index_path.write_text(index_content, encoding="utf-8")
-        logger.info("Created project index for %s.", project_name)
-
-    def _log_project_summary(
-        self,
-        project_name: str,
-        tasks: List[Dict],
-        success_count: int,
-    ) -> None:
-        root_tasks = [t for t in tasks if not t.get("parent")]
-        logger.info(
-            "Exported %d/%d root tasks from %s.",
-            success_count,
-            len(root_tasks),
-            project_name,
-        )
-
-    def _handle_conflicts(
-        self,
-        task: Dict,
-        file_path: Optional[Path],
-        record: Optional[Dict],
-    ) -> Tuple[Optional[Path], bool]:
-        if file_path and file_path.exists():
-            local_modified = self._is_local_modified(file_path, record)
-            if local_modified:
-                if self.settings.conflict_policy == "skip":
-                    logger.info(
-                        "Local edits detected for %s; skipping due to policy.",
-                        task.get("name"),
-                    )
-                    return file_path, True
-                if self.settings.conflict_policy == "copy":
-                    return self._conflict_copy_path(file_path), False
-        return file_path, False
-
-    def _collect_subtasks(
-        self, task_id: str
-    ) -> tuple[Dict[str, List[Dict]], List[Dict], Dict[str, List[Dict]]]:
-        subtasks = self._fetch_subtasks_recursive(task_id, depth=1)
-        level1 = subtasks.get(task_id, [])
-        nested: Dict[str, List] = {}
-        for sub in level1:
-            sub_id = sub.get("gid", "")
-            nested[sub_id] = subtasks.get(sub_id, [])
-        return subtasks, level1, nested
-
-    def _collect_stories(self, task_id: str) -> List[Dict]:
-        return self.api.get_task_stories(task_id)
-
-    def _download_task_attachments(
-        self,
-        full_task: Dict,
-        project_folder: Path,
-        errors: List[AsanaApiError],
-    ) -> List[Dict[str, str]]:
-        downloaded = []
-        for att in (full_task.get("attachments") or []):
-            try:
-                rel_path = self._resolve_attachment(att, project_folder)
-            except AsanaAuthError:
-                raise
-            except AsanaApiError as exc:
-                logger.error("Attachment download failed: %s", exc)
-                errors.append(exc)
-                continue
-            if rel_path:
-                downloaded.append(
-                    {"name": att.get("name", "attachment"), "path": rel_path}
-                )
-        return downloaded
-
-    def _download_subtask_attachments(
-        self,
-        subtasks: Dict[str, List[Dict]],
-        project_folder: Path,
-        errors: List[AsanaApiError],
-    ) -> Dict[str, List[Dict[str, str]]]:
-        subtask_attachments: Dict[str, List] = {}
-        all_subtasks = [s for subs in subtasks.values() for s in subs]
-        for sub in all_subtasks:
-            sub_downloaded = self._download_task_attachments(sub, project_folder, errors)
-            if sub_downloaded:
-                subtask_attachments[sub.get("gid", "")] = sub_downloaded
-        return subtask_attachments
-
-    def _resolve_attachment(self, attachment: Dict, project_folder: Path) -> Optional[str]:
-        """Return the vault-relative path of an attachment, downloading it if needed."""
-        attachment_id = attachment.get("gid")
-        if not attachment_id:
-            return None
-        with self._stats_lock:
-            lock = self._attachment_locks.setdefault(attachment_id, threading.Lock())
-
-        with lock:
-            cached = self.state.get_attachment_path(attachment_id)
-            if cached and (self.vault_path / cached).is_file():
-                self._increment_stat("attachments_skipped")
-                return cached
-            file_path = self.api.download_attachment(
-                attachment, project_folder, self.paths.allocate
-            )
-            if not file_path:
-                return None
-            relative = self._to_relative(file_path)
-            self.state.mark_attachment_downloaded(attachment_id, relative)
-        self._increment_stat("attachments_downloaded")
-        return relative
-
-    def _build_task_markdown(
-        self,
-        full_task: Dict,
-        project_name: str,
-        downloaded: List[Dict[str, str]],
-        level1: List[Dict],
-        nested: Dict[str, List[Dict]],
-        stories: List[Dict],
-        subtask_attachments: Dict[str, List[Dict[str, str]]],
-    ) -> str:
-        return self.formatter.format_task_markdown(
-            full_task,
-            project_name,
-            downloaded_attachments=downloaded,
-            subtasks=level1,
-            nested_subtasks=nested,
-            stories=stories,
-            subtask_attachments=subtask_attachments,
-            frontmatter=self.settings.frontmatter,
-        )
-
-    @staticmethod
-    def _keep_local_parts(markdown: str, existing: Optional[Path]) -> str:
-        """Carry zones and enhancer fields of an existing file into *markdown*."""
-        if not (existing and existing.is_file()):
-            return markdown
-        try:
-            old = existing.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            logger.warning("%s is not valid UTF-8, its notes cannot be kept.", existing)
-            return markdown
-        return merge_preserved(markdown, old)
-
-    def _default_path(self, task: Dict, project_folder: Path) -> Path:
-        filename = sanitize_filename(task.get("name") or "") or "untitled"
-        return self.paths.allocate(project_folder / f"{filename}.md")
-
-    def _write_task_markdown(self, file_path: Path, markdown: str) -> None:
-        file_path.write_text(markdown, encoding="utf-8")
-
-    def _increment_stat(self, key: str) -> None:
-        with self._stats_lock:
-            self._stats[key] += 1
-
-    def _init_stats(self) -> Dict[str, int]:
-        return {
-            "projects_exported": 0,
-            "projects_failed": 0,
-            "tasks_new": 0,
-            "tasks_updated": 0,
-            "tasks_unchanged": 0,
-            "tasks_skipped_completed": 0,
-            "tasks_skipped_conflict": 0,
-            "tasks_failed": 0,
-            "reference_files": 0,
-            "attachments_downloaded": 0,
-            "attachments_skipped": 0,
-        }
-
-    def _log_diff_report(self) -> None:
-        logger.info("Diff report:")
-        logger.info(
-            "  Tasks new: %d | updated: %d | unchanged: %d",
-            self._stats["tasks_new"],
-            self._stats["tasks_updated"],
-            self._stats["tasks_unchanged"],
-        )
-        logger.info(
-            "  Skipped completed: %d | skipped conflicts: %d | failed: %d",
-            self._stats["tasks_skipped_completed"],
-            self._stats["tasks_skipped_conflict"],
-            self._stats["tasks_failed"],
-        )
-        logger.info(
-            "  Attachments downloaded: %d | reused: %d",
-            self._stats["attachments_downloaded"],
-            self._stats["attachments_skipped"],
-        )
-        if self._stats["reference_files"]:
-            logger.info("  Reference files created: %d", self._stats["reference_files"])
-
-    def _format_run_duration(self) -> str:
-        if not self._run_started_at:
-            return "unknown duration"
-
-        now = datetime.now(timezone.utc)
-        total_seconds = max(0, int((now - self._run_started_at).total_seconds()))
-        hours, remainder = divmod(total_seconds, 3600)
-        minutes, seconds = divmod(remainder, 60)
-
-        if hours:
-            return f"{hours}h {minutes}m {seconds}s"
-        if minutes:
-            return f"{minutes}m {seconds}s"
-        return f"{seconds}s"
-
-    def _write_summary_json(self, result: ExportResult) -> None:
-        if not self._run_started_at:
-            return
-
-        now = datetime.now(timezone.utc)
-        duration_seconds = (now - self._run_started_at).total_seconds()
-        summary = {
-            "result": result.value,
-            "failures": self._failures,
-            "conflicts": self._conflicts,
-            "api": self.api.stats,
-            "started_at": self._run_started_at.isoformat(),
-            "finished_at": now.isoformat(),
-            "duration_seconds": round(duration_seconds, 2),
-            "stats": self._stats,
-            "settings": {
-                "include_completed": self.settings.include_completed,
-                "completed_within_days": self.settings.completed_within_days,
-                "project_filter": self.settings.project_filter,
-                "conflict_policy": self.settings.conflict_policy,
-                "max_workers": self.settings.max_workers,
-            },
-        }
-
-        summary_path = self.vault_path / ".asana_export_summary.json"
-        try:
-            summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-            logger.info("Wrote summary to %s.", summary_path)
-        except OSError as exc:
-            logger.error("Could not write summary JSON: %s", exc)
-
-    def _should_include_completed(self, task: Dict) -> bool:
-        if not task.get("completed", False):
-            return True
-
-        if self.settings.completed_within_days is not None:
-            completed_at = task.get("completed_at") or ""
-            return self._completed_within_days(completed_at)
-
-        return self.settings.include_completed
-
-    def _completed_within_days(self, completed_at: str) -> bool:
-        if not completed_at:
-            return False
-        try:
-            parsed = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-        except ValueError:
-            return False
-        now = datetime.now(timezone.utc)
-        delta = now - parsed.astimezone(timezone.utc)
-        return delta.days <= self.settings.completed_within_days
-
-    def _fetch_subtasks_recursive(
-        self, task_id: str, depth: int
-    ) -> Dict[str, List[Dict]]:
-        """Return a mapping of {task_gid: [subtask_dicts]} up to SUBTASK_FETCH_DEPTH.
-
-        Args:
-            task_id: GID of the parent task.
-            depth:   Current recursion depth (starts at 1).
-
-        Returns:
-            Dict where each key is a task GID and value is its direct subtasks.
-        """
-        result: Dict[str, List[Dict]] = {}
-        subtasks = self.api.get_task_subtasks(task_id)
-        result[task_id] = subtasks
-
-        if depth < SUBTASK_FETCH_DEPTH:
-            for sub in subtasks:
-                sub_id = sub.get("gid", "")
-                if sub_id and sub.get("num_subtasks", 0) > 0:
-                    child_map = self._fetch_subtasks_recursive(sub_id, depth + 1)
-                    result.update(child_map)
-
-        return result
-
-    def _resolve_task_path(
-        self, task_id: str, record: Optional[Dict]
-    ) -> Optional[Path]:
-        """Return the existing file of a task, wherever it has been moved to."""
-        stored = (record or {}).get("file")
-        if stored and (self.vault_path / stored).is_file():
-            return self.vault_path / stored
-        found = self.gid_index.find_task(task_id)
-        if found and record:
-            self.state.set_task_path(task_id, self._to_relative(found))
-        return found
-
-    def _should_update_remote(
-        self,
-        record: Optional[Dict],
-        remote_modified_at: Optional[str],
-    ) -> bool:
-        """Return True when the remote task changed or was never exported."""
-        if self.settings.full_resync or not record:
-            return True
-        last_remote = record.get("asana_modified_at")
-        if not last_remote:
-            return True
-        return last_remote != remote_modified_at
-
-    def _is_local_modified(self, file_path: Path, record: Optional[Dict]) -> bool:
-        """Return True if the local file content differs from last export."""
-        if not record:
-            return False
-        expected_hash = record.get("content_hash")
-        if not expected_hash:
-            return False
-        try:
-            text = file_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            return True
-        return content_hash(hashable_text(text)) != expected_hash
-
-    def _conflict_copy_path(self, file_path: Path) -> Path:
-        """Return a new path for a conflict copy of *file_path*."""
-        timestamp = datetime.now().strftime("%Y-%m-%d %H%M")
-        conflict_name = (
-            f"{file_path.stem} (Asana-Konflikt {timestamp}){file_path.suffix}"
-        )
-        return self.paths.allocate(file_path.parent / conflict_name)
-
-    # ------------------------------------------------------------------
-    # Reference file (task in multiple projects)
-    # ------------------------------------------------------------------
-
-    def _write_reference_file(
-        self,
-        task: Dict,
-        project_id: str,
-        current_project_name: str,
-        project_folder: Path,
-    ) -> None:
-        """Create or refresh the cross-project reference stub (raises on failure)."""
-        task_id = task.get("gid", "")
-        task_projects = task.get("projects") or []
-        primary_project_name = (
-            task_projects[0].get("name", "Unknown") if task_projects else "Unknown"
-        )
-        content = self.formatter.format_reference_file(
-            task, current_project_name, primary_project_name, project_id
-        )
-
-        stored = self.state.get_reference_path(task_id, project_id)
-        path = self.vault_path / stored if stored else None
-        if not (path and path.is_file()):
-            path = self.gid_index.find_reference(task_id, project_id)
-        if path is None:
-            path = self._default_path(task, project_folder)
-
-        content = self._keep_local_parts(content, path)
-        if not (path.is_file() and path.read_text(encoding="utf-8") == content):
-            path.write_text(content, encoding="utf-8")
-            logger.debug("Wrote reference for %s.", task.get("name"))
-        self.state.set_reference_path(task_id, project_id, self._to_relative(path))
-
-    # ------------------------------------------------------------------
-    # Vault setup
-    # ------------------------------------------------------------------
-
-    def _create_gitignore(self) -> None:
-        """Ensure the vault has the exporter .gitignore entries."""
-        block = """# Asana Obsidian Export
+_GITIGNORE = """# Asana Obsidian Export
 
 # Attachment files and media
 attachments/
@@ -891,17 +96,926 @@ __pycache__/
 .asana_export.lock
 _Reports/logs/
 """
-        gitignore_path = self.vault_path / ".gitignore"
-        if not gitignore_path.exists():
-            gitignore_path.write_text(block)
-            logger.info("Created .gitignore at %s.", gitignore_path)
-            return
 
-        existing = gitignore_path.read_text(encoding="utf-8")
+
+class ConfigurationError(RuntimeError):
+    """The run cannot start with these settings."""
+
+
+class AsanaExporter:
+    """Orchestrates a full Asana workspace export to an Obsidian vault.
+
+    Usage::
+
+        settings = ExporterSettings(token="...", vault_path=Path("./vault"))
+        result = AsanaExporter(settings).export_workspace()
+    """
+
+    def __init__(self, settings: ExporterSettings) -> None:
+        self.settings = settings
+        self.vault_path: Path = settings.vault_path
+        self.api = AsanaApiClient(settings.token, settings.requests_per_minute)
+        self.state = ExportState(settings.vault_path, load=not settings.rebuild_state)
+        self.formatter = MarkdownFormatter()
+        self.writer = VaultWriter(self.vault_path, self.state, settings.dry_run)
+        self.writer.make_folder(self.vault_path)
+        self.paths = PathAllocator()
+        self.gid_index = GidIndex(self.vault_path)
+        self.run_log = RunLog()
+        self._lock = threading.Lock()
+        # One lock per attachment: different files download in parallel
+        self._attachment_locks: Dict[str, threading.Lock] = {}
+        self._run_started_at: Optional[datetime] = None
+        logger.info("Initialized exporter for vault at: %s", self.vault_path)
+
+    @property
+    def _stats(self) -> Dict[str, int]:
+        return self.run_log.stats
+
+    # ------------------------------------------------------------------
+    # Run
+    # ------------------------------------------------------------------
+
+    def export_workspace(self) -> ExportResult:
+        """Export the whole workspace.
+
+        Returns:
+            ``OK``, ``PARTIAL`` (some items failed), ``FATAL`` (run aborted)
+            or ``INTERRUPTED``.
+        """
+        logger.info("=" * 60)
+        logger.info("Starting Asana to Obsidian Export")
+        logger.info("=" * 60)
+
+        self.run_log = RunLog()
+        self._run_started_at = datetime.now(timezone.utc)
+        result = ExportResult.OK
+        try:
+            self._export()
+        except KeyboardInterrupt:
+            logger.warning("Interrupted. Saving state.")
+            result = ExportResult.INTERRUPTED
+        except (AsanaApiError, ConfigurationError, OSError) as exc:
+            logger.error("Export aborted: %s", exc)
+            result = ExportResult.FATAL
+        finally:
+            try:
+                self.state.update_last_run()
+                if result is ExportResult.OK:
+                    self.state.update_last_sync()
+                self.writer.save_state()
+            except OSError as exc:
+                logger.error("Could not save state file: %s", exc)
+                result = ExportResult.FATAL
+
+        if result is ExportResult.OK and self.run_log.events["failures"]:
+            result = ExportResult.PARTIAL
+        self._finalize_export(result)
+        return result
+
+    def _export(self) -> None:
+        user = self.api.get_user_info()
+        logger.info("Authenticated as: %s", user.get("name", "Unknown"))
+        self._select_workspace(user.get("workspaces") or [])
+        self._create_gitignore()
+        self.gid_index = GidIndex(self.vault_path)
+        if self.settings.rebuild_state:
+            self._rebuild_state()
+
+        selected, known = self._get_projects_to_export()
+        projects = self._load_projects(selected)
+        my_tasks = self._load_my_tasks()
+        if my_tasks:
+            projects[MY_TASKS_GID] = my_tasks
+        if not projects and not selected:
+            logger.warning("No projects found.")
+
+        self._export_all_tasks(projects)
+
+        known.add(MY_TASKS_GID)
+        Archiver(
+            self.settings, self.api, self.state, self.writer,
+            self.run_log, self._resolve_task_path,
+        ).run(projects, known)
+
+        self._write_project_files(projects)
+
+    def _select_workspace(self, workspaces: List[Dict]) -> None:
+        wanted = self.settings.workspace
+        if wanted:
+            matches = [
+                w for w in workspaces
+                if wanted == w.get("gid") or wanted.casefold() == (w.get("name") or "").casefold()
+            ]
+        else:
+            matches = workspaces
+        if len(matches) != 1:
+            available = ", ".join(f"{w.get('name')} ({w.get('gid')})" for w in workspaces)
+            raise ConfigurationError(
+                f"Choose one workspace with --workspace. Available: {available or 'none'}"
+            )
+        workspace_id = matches[0]["gid"]
+        # Another workspace would make every task in the vault look deleted
+        previous = self.state.workspace_id
+        if previous and previous != workspace_id:
+            raise ConfigurationError(
+                f"This vault belongs to workspace {previous}, not {workspace_id}."
+            )
+        self.state.workspace_id = workspace_id
+        self.api.use_workspace(workspace_id)
+
+    def _rebuild_state(self) -> None:
+        """Fill the empty state from the files already in the vault.
+
+        Hashes and timestamps stay empty, so every task is rewritten where it is.
+        """
+        for task_id, path in self.gid_index.tasks.items():
+            relative = self._to_relative(path)
+            self.state.set_task_path(task_id, relative)
+            for reason, folder in ARCHIVE_FOLDERS.items():
+                if relative.startswith(f"{ARCHIVE_DIR}/{folder}/"):
+                    self.state.update_task(task_id, archived=reason)
+        for ref, path in self.gid_index.references.items():
+            self.state.set_reference_path(
+                ref.task_gid, ref.project_gid, self._to_relative(path)
+            )
+        for readme in sorted(self.vault_path.rglob("README.md")):
+            data, _ = parse_frontmatter(readme.read_text(encoding="utf-8", errors="replace"))
+            if data.get("type") == "project" and data.get("asana_gid"):
+                self.state.set_project_folder(
+                    str(data["asana_gid"]), self._to_relative(readme.parent)
+                )
+        self.writer.save_state()
+        logger.info("Rebuilt state: %d tasks found.", len(self.gid_index.tasks))
+
+    def _to_relative(self, path: Path) -> str:
+        return path.relative_to(self.vault_path).as_posix()
+
+    # ------------------------------------------------------------------
+    # Phase 1: load
+    # ------------------------------------------------------------------
+
+    def _get_projects_to_export(self) -> Tuple[List[Dict], Set[str]]:
+        """Return the selected projects and the GIDs of all projects."""
+        projects = self.api.get_projects()
+        if self.settings.include_archived:
+            projects += [
+                {**p, "archived": True} for p in self.api.get_projects(archived=True)
+            ]
+        known = {p["gid"] for p in projects}
+
+        if self.settings.project_filter:
+            needle = self.settings.project_filter.lower()
+            selected = [p for p in projects if p.get("name", "").lower() == needle]
+            if not selected:
+                raise ConfigurationError(
+                    f"No project found matching --project: {self.settings.project_filter}"
+                )
+            logger.info("Project filter active: only '%s'.", self.settings.project_filter)
+            return selected, known
+        return projects, known
+
+    def _load_projects(self, selected: List[Dict]) -> Dict[str, Project]:
+        loaded: Dict[str, Project] = {}
+        for number, data in enumerate(selected, start=1):
+            name = data.get("name") or "Untitled"
+            logger.info("Loading project %d/%d: %s", number, len(selected), name)
+            try:
+                folder = self._project_folder(data)
+                loaded[data["gid"]] = Project(
+                    data=data,
+                    folder=folder,
+                    tasks=self.api.get_project_tasks(data["gid"]),
+                    sections=self.api.get_project_sections(data["gid"]),
+                    status=self._load_status(data["gid"], name),
+                )
+            except AsanaAuthError:
+                raise
+            except Exception as exc:
+                logger.error("Failed to load project %s: %s", name, exc)
+                self.run_log.count("projects_failed")
+                self.run_log.failure(data["gid"], name, name, "project", exc)
+        return loaded
+
+    def _load_status(self, project_id: str, name: str) -> Optional[Dict]:
+        try:
+            updates = self.api.get_status_updates(project_id)
+        except AsanaAuthError:
+            raise
+        except AsanaApiError as exc:
+            if exc.status not in _STATUS_UNAVAILABLE:
+                self.run_log.failure(project_id, name, name, "status_update", exc)
+            return None
+        return max(updates, key=lambda u: u.get("created_at") or "", default=None)
+
+    def _load_my_tasks(self) -> Optional[Project]:
+        """Return the user's tasks that belong to no project."""
+        if self.settings.project_filter:
+            return None
+        try:
+            tasks = [t for t in self.api.get_my_tasks() if not t.get("projects")]
+        except AsanaAuthError:
+            raise
+        except AsanaApiError as exc:
+            self.run_log.failure(MY_TASKS_GID, "My Tasks", MY_TASKS_FOLDER, "project", exc)
+            return None
+        if not tasks and MY_TASKS_GID not in self.state.project_folders():
+            return None
+        self.state.set_project_folder(MY_TASKS_GID, MY_TASKS_FOLDER)
+        return Project(
+            data={"gid": MY_TASKS_GID, "name": MY_TASKS_FOLDER},
+            folder=MY_TASKS_FOLDER,
+            tasks=tasks,
+        )
+
+    def _project_folder(self, project: Dict) -> str:
+        """Return the stable folder of a project, unique across projects."""
+        project_id = project["gid"]
+        folders = self.state.project_folders()
+        prefix = f"{ARCHIVE_DIR}/Projects/" if project.get("archived") else ""
+        current = folders.get(project_id)
+        if current and current.startswith(f"{ARCHIVE_DIR}/") == bool(prefix):
+            return current
+        # The project was archived or reactivated in Asana
+        has_folder = bool(current) and (self.vault_path / current).is_dir()
+
+        base = sanitize_filename(project.get("name") or "") or "untitled"
+        taken = {f.casefold() for gid, f in folders.items() if gid != project_id}
+        reserved = {n.casefold() for n in (*SKIP_DIRS, MY_TASKS_FOLDER, "attachments")}
+        candidate, counter = base, 0
+        while candidate.casefold() in reserved or (prefix + candidate).casefold() in taken:
+            counter += 1
+            candidate = f"{base}_{counter}"
+        folder = prefix + candidate
+        if has_folder:
+            return move_project_folder(
+                self.writer, self.state, project_id, current, folder
+            )
+        self.state.set_project_folder(project_id, folder)
+        return folder
+
+    # ------------------------------------------------------------------
+    # Phase 2: tasks
+    # ------------------------------------------------------------------
+
+    def _export_all_tasks(self, projects: Dict[str, Project]) -> None:
+        parents = {
+            t.get("gid")
+            for p in projects.values()
+            for t in p.tasks
+            if not t.get("parent") and self._is_wanted(t)
+        }
+        jobs: List[Tuple[Dict, Project]] = []
+        for project in projects.values():
+            for task in project.tasks:
+                # Embedded in an exported parent; otherwise it gets its own file
+                if (task.get("parent") or {}).get("gid") in parents:
+                    continue
+                if self._primary_project(task, project, projects) == project.gid:
+                    jobs.append((task, project))
+
+        executor = ThreadPoolExecutor(max_workers=self.settings.max_workers)
+        try:
+            futures = [executor.submit(self._export_one, *job) for job in jobs]
+            for number, future in enumerate(as_completed(futures), start=1):
+                future.result()
+                self.writer.save_state_if_due()
+                if number % _PROGRESS_EVERY == 0 or number == len(jobs):
+                    logger.info("Tasks %d/%d", number, len(jobs))
+        finally:
+            # On interrupt or abort: drop queued tasks, let running ones finish
+            executor.shutdown(wait=True, cancel_futures=True)
+        self._stats["projects_exported"] = len(projects)
+        self.writer.save_state()
+
+    def _primary_project(
+        self, task: Dict, current: Project, projects: Dict[str, Project]
+    ) -> str:
+        """The task's file lives in its first project that is being exported."""
+        if self.settings.project_filter:
+            return current.gid
+        for member in task.get("projects") or []:
+            if member.get("gid") in projects:
+                return member["gid"]
+        return current.gid
+
+    def _is_wanted(self, task: Dict) -> bool:
+        # The completed filter only keeps new tasks out; exported ones stay current
+        return bool(self.state.get_task_record(task.get("gid"))) or (
+            self._should_include_completed(task)
+        )
+
+    def _export_one(self, task: Dict, project: Project) -> None:
+        if not self._is_wanted(task):
+            logger.debug("Skipping completed task %s.", task.get("gid"))
+            self.run_log.count("tasks_skipped_completed")
+            return
+        self.export_task(task, project)
+
+    def export_task(self, task: Dict, project: Project) -> bool:
+        """Export one task to its markdown file.
+
+        Returns:
+            ``True`` on success.  Failures are recorded for the report.
+
+        Raises:
+            AsanaAuthError: If Asana rejects the token.
+        """
+        task_id = task.get("gid")
+        stage = "write"
+        try:
+            record = self.state.get_task_record(task_id)
+            file_path = self._resolve_task_path(task_id, record)
+            file_path, must_rewrite = self._place(task, record, file_path, project)
+            # The task list already has modified_at: no detail request needed
+            if file_path and not must_rewrite and not self._should_update_remote(
+                record, task.get("modified_at")
+            ):
+                return self._skip_unchanged(task_id, project)
+            if self.settings.dry_run:
+                return self._plan(task, record, file_path)
+
+            stage = "task_details"
+            full_task = self.api.get_task_details(task_id)
+            if not full_task:
+                raise AsanaApiError("task no longer exists", f"tasks/{task_id}", 404)
+            modified_at = full_task.get("modified_at")
+            if file_path and not must_rewrite and not self._should_update_remote(
+                record, modified_at
+            ):
+                return self._skip_unchanged(task_id, project)
+
+            stage = "write"
+            existing = file_path
+            file_path, should_skip = self._handle_conflicts(task, file_path, record)
+            if should_skip:
+                self.run_log.count("tasks_skipped_conflict")
+                return True
+
+            stage = "subtasks"
+            subtasks = self._fetch_subtasks_recursive(task_id, depth=1)
+            stage = "stories"
+            stories, history = self._collect_stories(task_id)
+
+            stage = "attachment"
+            errors: List[AsanaApiError] = []
+            folder = self.vault_path / project.folder
+            self.writer.make_folder(folder)
+            self._list_attachments(full_task, errors)
+            downloaded = self._download_attachments(full_task, folder, errors)
+            subtask_attachments = {}
+            for sub in [s for subs in subtasks.values() for s in subs]:
+                self._list_attachments(sub, errors)
+                files = self._download_attachments(sub, folder, errors)
+                if files:
+                    subtask_attachments[sub.get("gid", "")] = files
+
+            stage = "write"
+            markdown = self.formatter.format_task_markdown(
+                full_task,
+                project.name,
+                downloaded_attachments=downloaded,
+                subtasks=subtasks.get(task_id, []),
+                nested_subtasks=subtasks,
+                stories=stories,
+                subtask_attachments=subtask_attachments,
+                frontmatter=self.settings.frontmatter,
+                history=history,
+                subtask_depth=self.settings.subtask_depth,
+            )
+            if file_path is None:
+                file_path = self._default_path(task, folder)
+            markdown = self._keep_local_parts(markdown, existing)
+            self.writer.write(file_path, markdown)
+
+            # Without a remote timestamp the next run exports the task again
+            exported_modified_at = None if errors else modified_at
+            if existing and file_path != existing:
+                self._record_conflict(
+                    task_id, record, existing, file_path, exported_modified_at, project
+                )
+            else:
+                self.state.mark_task_exported(
+                    task_id,
+                    self._to_relative(file_path),
+                    asana_modified_at=exported_modified_at,
+                    content_hash=content_hash(hashable_text(markdown)),
+                    project_gid=project.gid,
+                )
+            self.run_log.count("tasks_new" if record is None else "tasks_updated")
+            if errors:
+                self.run_log.count("tasks_failed")
+                for error in errors:
+                    self._task_failure(task, project, "attachment", error)
+                return False
+            logger.info("Exported task: %s", task.get("name", "Untitled"))
+            return True
+
+        except AsanaAuthError:
+            raise
+        except Exception as exc:
+            logger.error("Failed to export task %s (%s): %s", task_id, stage, exc)
+            self.run_log.count("tasks_failed")
+            self._task_failure(task, project, stage, exc)
+            return False
+
+    def _task_failure(
+        self, task: Dict, project: Project, stage: str, error: Exception
+    ) -> None:
+        self.run_log.failure(
+            task.get("gid"), task.get("name", ""), project.name, stage, error
+        )
+
+    def _place(
+        self,
+        task: Dict,
+        record: Optional[Dict],
+        file_path: Optional[Path],
+        project: Project,
+    ) -> Tuple[Optional[Path], bool]:
+        """Move an existing file to where it belongs now.
+
+        Returns the (new) path and whether the content must be rewritten.
+        """
+        task_id = task["gid"]
+        folder = self.vault_path / project.folder
+        self._drop_reference(task_id, project)
+        if not record or not file_path:
+            return file_path, False
+
+        archived = record.get("archived")
+        if archived == COMPLETED and task.get("completed"):
+            return file_path, False
+        old_project = record.get("project_gid")
+        old_folder = self.state.project_folders().get(old_project)
+        changed_project = (
+            not self.settings.project_filter
+            and old_project not in (None, project.gid)
+            and old_folder is not None
+            # Files the user sorted elsewhere stay where they are
+            and file_path.parent == self.vault_path / old_folder
+        )
+        if not (archived or changed_project):
+            return file_path, False
+
+        source = self._to_relative(file_path)
+        target = self.writer.move(file_path, folder)
+        if target is None:  # dry run
+            return file_path, bool(archived)
+        self.state.update_task(
+            task_id,
+            file=self._to_relative(target),
+            archived=None,
+            project_gid=project.gid,
+        )
+        self.run_log.add(
+            "moved",
+            {
+                "reason": "restored" if archived else "project changed",
+                "from": source,
+                "to": self._to_relative(target),
+            },
+        )
+        # A restored file may still say "removed" in its frontmatter
+        return target, bool(archived)
+
+    def _drop_reference(self, task_id: str, project: Project) -> None:
+        """Remove the stub of a project that now holds the task itself."""
+        stored = self.state.get_reference_path(task_id, project.gid)
+        if not stored or self.settings.dry_run:
+            return
+        path = self.vault_path / stored
+        if path.is_file():
+            self.writer.remove(path)
+        self.state.remove_reference(task_id, project.gid)
+
+    def _plan(
+        self, task: Dict, record: Optional[Dict], file_path: Optional[Path]
+    ) -> bool:
+        """Dry run: only note what would happen."""
+        if record and file_path:
+            self.run_log.add("planned_update", self._to_relative(file_path))
+            self.run_log.count("tasks_updated")
+        else:
+            self.run_log.add("planned_new", task.get("name", "Untitled"))
+            self.run_log.count("tasks_new")
+        return True
+
+    def _skip_unchanged(self, task_id: str, project: Project) -> bool:
+        logger.debug("Task %s unchanged, skipping.", task_id)
+        record = self.state.get_task_record(task_id) or {}
+        if not record.get("archived"):
+            self.state.update_task(task_id, project_gid=project.gid)
+        self.run_log.count("tasks_unchanged")
+        return True
+
+    def _record_conflict(
+        self,
+        task_id: str,
+        record: Dict,
+        original: Path,
+        copy: Path,
+        modified_at: Optional[str],
+        project: Project,
+    ) -> None:
+        """Keep tracking the original; remember that this version was copied."""
+        self.state.mark_task_exported(
+            task_id,
+            self._to_relative(original),
+            asana_modified_at=modified_at,
+            content_hash=record.get("content_hash"),
+            project_gid=project.gid,
+        )
+        conflict = {
+            "task_gid": task_id,
+            "file": self._to_relative(original),
+            "copy": self._to_relative(copy),
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+        self.state.add_conflict(conflict)
+        self.run_log.add("conflicts", conflict)
+
+    def _collect_stories(self, task_id: str) -> Tuple[List[Dict], List[Dict]]:
+        """Return comments/attachment events and the remaining history."""
+        stories = self.api.get_task_stories(task_id, self.settings.include_history)
+        return (
+            [s for s in stories if story_kind(s)],
+            [s for s in stories if not story_kind(s)],
+        )
+
+    def _fetch_subtasks_recursive(
+        self, task_id: str, depth: int
+    ) -> Dict[str, List[Dict]]:
+        """Return ``{task_gid: [subtasks]}`` down to ``subtask_depth`` levels."""
+        if self.settings.subtask_depth < 1:
+            return {}
+        subtasks = self.api.get_task_subtasks(task_id)
+        result: Dict[str, List[Dict]] = {task_id: subtasks}
+        if depth < self.settings.subtask_depth:
+            for sub in subtasks:
+                if sub.get("gid") and sub.get("num_subtasks", 0) > 0:
+                    result.update(self._fetch_subtasks_recursive(sub["gid"], depth + 1))
+        return result
+
+    # ------------------------------------------------------------------
+    # Attachments
+    # ------------------------------------------------------------------
+
+    def _list_attachments(self, task: Dict, errors: List[AsanaApiError]) -> None:
+        """Fill in the attachments of *task*; failures are collected."""
+        try:
+            task["attachments"] = self.api.get_task_attachments(task["gid"])
+        except AsanaAuthError:
+            raise
+        except AsanaApiError as exc:
+            logger.error("Could not list attachments: %s", exc)
+            errors.append(exc)
+            return
+        task["num_attachments"] = len(task["attachments"])
+
+    def _download_attachments(
+        self, task: Dict, folder: Path, errors: List[AsanaApiError]
+    ) -> List[Dict[str, str]]:
+        downloaded = []
+        for attachment in task.get("attachments") or []:
+            try:
+                path = self._resolve_attachment(attachment, folder)
+            except AsanaAuthError:
+                raise
+            except AsanaApiError as exc:
+                logger.error("Attachment download failed: %s", exc)
+                errors.append(exc)
+                continue
+            if path:
+                downloaded.append(
+                    {"name": attachment.get("name", "attachment"), "path": path}
+                )
+        return downloaded
+
+    def _resolve_attachment(self, attachment: Dict, folder: Path) -> Optional[str]:
+        """Return the vault-relative path of an attachment, downloading it if needed."""
+        attachment_id = attachment.get("gid")
+        if not attachment_id:
+            return None
+        with self._lock:
+            lock = self._attachment_locks.setdefault(attachment_id, threading.Lock())
+
+        with lock:
+            cached = self.state.get_attachment_path(attachment_id)
+            if cached and (self.vault_path / cached).is_file():
+                self.run_log.count("attachments_skipped")
+                return cached
+            file_path = self.api.download_attachment(
+                attachment, folder, self.paths.allocate
+            )
+            if not file_path:
+                return None
+            relative = self._to_relative(file_path)
+            self.state.mark_attachment_downloaded(attachment_id, relative)
+        self.run_log.count("attachments_downloaded")
+        return relative
+
+    # ------------------------------------------------------------------
+    # Files and conflicts
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _keep_local_parts(markdown: str, existing: Optional[Path]) -> str:
+        """Carry zones and enhancer fields of an existing file into *markdown*."""
+        if not (existing and existing.is_file()):
+            return markdown
+        try:
+            old = existing.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            logger.warning("%s is not valid UTF-8, its notes cannot be kept.", existing)
+            return markdown
+        return merge_preserved(markdown, old)
+
+    def _default_path(self, task: Dict, folder: Path) -> Path:
+        filename = sanitize_filename(task.get("name") or "") or "untitled"
+        return self.paths.allocate(folder / f"{filename}.md")
+
+    def _resolve_task_path(
+        self, task_id: str, record: Optional[Dict]
+    ) -> Optional[Path]:
+        """Return the existing file of a task, wherever it has been moved to."""
+        stored = (record or {}).get("file")
+        if stored and (self.vault_path / stored).is_file():
+            return self.vault_path / stored
+        found = self.gid_index.find_task(task_id)
+        if found and record:
+            self.state.set_task_path(task_id, self._to_relative(found))
+        return found
+
+    def _should_update_remote(
+        self, record: Optional[Dict], remote_modified_at: Optional[str]
+    ) -> bool:
+        """Return True when the remote task changed or was never exported."""
+        if self.settings.full_resync or not record:
+            return True
+        last_remote = record.get("asana_modified_at")
+        return not last_remote or last_remote != remote_modified_at
+
+    def _handle_conflicts(
+        self, task: Dict, file_path: Optional[Path], record: Optional[Dict]
+    ) -> Tuple[Optional[Path], bool]:
+        if file_path and self._is_local_modified(file_path, record):
+            if self.settings.conflict_policy == "skip":
+                logger.info("Local edits in %s; skipping due to policy.", task.get("name"))
+                return file_path, True
+            if self.settings.conflict_policy == "copy":
+                return self._conflict_copy_path(file_path), False
+        return file_path, False
+
+    def _is_local_modified(self, file_path: Path, record: Optional[Dict]) -> bool:
+        expected = (record or {}).get("content_hash")
+        if not expected:
+            return False
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return True
+        return content_hash(hashable_text(text)) != expected
+
+    def _conflict_copy_path(self, file_path: Path) -> Path:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H%M")
+        name = f"{file_path.stem} (Asana-Konflikt {timestamp}){file_path.suffix}"
+        return self.paths.allocate(file_path.parent / name)
+
+    # ------------------------------------------------------------------
+    # Phase 4: references and project files
+    # ------------------------------------------------------------------
+
+    def _write_project_files(self, projects: Dict[str, Project]) -> None:
+        for project in projects.values():
+            folder = self.vault_path / project.folder
+            self.writer.make_folder(folder)
+            paths: Dict[str, str] = {}
+            listed: List[Dict] = []
+            for task in project.tasks:
+                path = self._index_target(task, project, projects)
+                if path:
+                    paths[task["gid"]] = path
+                    # Also list subtasks that have their own file
+                    listed.append({**task, "parent": None})
+                elif not task.get("parent"):
+                    listed.append(task)
+
+            if project.gid != MY_TASKS_GID:
+                self.writer.write(
+                    folder / "README.md",
+                    self.formatter.format_project_readme(project.data, project.status),
+                )
+            index_path = folder / "INDEX.md"
+            index = self.formatter.format_project_index(
+                project.name, listed, project.sections, paths
+            )
+            self.writer.write(index_path, self._keep_local_parts(index, index_path))
+        self.writer.save_state()
+
+    def _index_target(
+        self, task: Dict, project: Project, projects: Dict[str, Project]
+    ) -> Optional[str]:
+        """Return the file the project index should link for *task*."""
+        record = self.state.get_task_record(task.get("gid"))
+        main = (record or {}).get("file")
+        if main and not (self.vault_path / main).is_file():
+            main = None
+        primary_id = self._primary_project(task, project, projects)
+        if primary_id == project.gid:
+            return main
+        if not (main or self._should_include_completed(task)):
+            return None
+        try:
+            return self._write_reference_file(task, project, projects[primary_id], main)
+        except Exception as exc:
+            logger.error("Failed to create reference for %s: %s", task.get("gid"), exc)
+            self._task_failure(task, project, "reference", exc)
+            return None
+
+    def _write_reference_file(
+        self,
+        task: Dict,
+        project: Project,
+        primary: Project,
+        main_path: Optional[str],
+    ) -> Optional[str]:
+        """Create or refresh the stub in *project*; returns its path."""
+        if self.settings.dry_run:
+            return None
+        task_id = task.get("gid", "")
+        content = self.formatter.format_reference_file(
+            task, project.name, primary.name, project.gid, main_path
+        )
+        stored = self.state.get_reference_path(task_id, project.gid)
+        path = self.vault_path / stored if stored else None
+        if not (path and path.is_file()):
+            path = self.gid_index.find_reference(task_id, project.gid)
+        if path is None:
+            path = self._default_path(task, self.vault_path / project.folder)
+        self.writer.write(path, self._keep_local_parts(content, path))
+        relative = self._to_relative(path)
+        self.state.set_reference_path(task_id, project.gid, relative)
+        self.run_log.count("reference_files")
+        return relative
+
+    # ------------------------------------------------------------------
+    # Summary and report
+    # ------------------------------------------------------------------
+
+    def _finalize_export(self, result: ExportResult) -> None:
+        summary = self._build_summary(result)
+        if self.settings.dry_run:
+            self._print_plan()
+        else:
+            self._write_summary_files(summary)
+
+        logger.info("=" * 60)
+        logger.info(
+            "Export complete! Exported %d projects in %s.",
+            self._stats["projects_exported"],
+            self._format_run_duration(),
+        )
+        logger.info("Vault location: %s", self.vault_path)
+        self._log_diff_report()
+        logger.info("=" * 60)
+        logger.info(
+            "Result: %s (%d failures).",
+            result.value.upper(),
+            len(self.run_log.events["failures"]),
+        )
+
+    def _build_summary(self, result: ExportResult) -> Dict:
+        started = self._run_started_at or datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        events = self.run_log.events
+        failures = []
+        for failure in events["failures"]:
+            path = self.state.get_task_path(failure["gid"])
+            if path and (self.vault_path / path).is_file():
+                failure = {**failure, "file": path}
+            failures.append(failure)
+        return {
+            "result": result.value,
+            "failures": failures,
+            "conflicts": events["conflicts"],
+            "archived": events["archived"],
+            "would_archive": events["would_archive"],
+            "moved": events["moved"],
+            "api": self.api.stats,
+            "started_at": started.isoformat(),
+            "finished_at": now.isoformat(),
+            "duration_seconds": round((now - started).total_seconds(), 2),
+            "stats": self._stats,
+            "settings": {
+                "include_completed": self.settings.include_completed,
+                "completed_within_days": self.settings.completed_within_days,
+                "project_filter": self.settings.project_filter,
+                "conflict_policy": self.settings.conflict_policy,
+                "max_workers": self.settings.max_workers,
+            },
+        }
+
+    def _write_summary_files(self, summary: Dict) -> None:
+        reports = self.vault_path / "_Reports"
+        history = reports / "history"
+        report = self.formatter.format_export_report(summary)
+        try:
+            self.writer.write(
+                self.vault_path / ".asana_export_summary.json",
+                json.dumps(summary, indent=2),
+            )
+            self.writer.write(reports / "Export-Report.md", report)
+            self.writer.write(
+                self.paths.allocate(
+                    history / f"Export-Report-{datetime.now():%Y%m%d-%H%M%S}.md"
+                ),
+                report,
+            )
+            old = sorted(history.glob("Export-Report-*.md"), key=lambda p: p.stat().st_mtime_ns)
+            for path in old[:-_REPORT_HISTORY]:
+                safe_delete(path, dry_run=False, expendable=True)
+        except OSError as exc:
+            logger.error("Could not write the report: %s", exc)
+
+    def _print_plan(self) -> None:
+        events = self.run_log.events
+        sections = (
+            ("Neu", events["planned_new"]),
+            ("Würde aktualisiert", events["planned_update"]),
+            ("Würde archiviert", [i["from"] for i in events["would_archive"]]),
+        )
+        for title, items in sections:
+            print(f"\n{title} ({len(items)}):")
+            for item in items:
+                print(f"  - {item}")
+
+    def _log_diff_report(self) -> None:
+        stats = self._stats
+        logger.info(
+            "  Tasks new: %d | updated: %d | unchanged: %d",
+            stats["tasks_new"], stats["tasks_updated"], stats["tasks_unchanged"],
+        )
+        logger.info(
+            "  Skipped completed: %d | skipped conflicts: %d | failed: %d",
+            stats["tasks_skipped_completed"],
+            stats["tasks_skipped_conflict"],
+            stats["tasks_failed"],
+        )
+        logger.info(
+            "  Attachments downloaded: %d | reused: %d | references: %d",
+            stats["attachments_downloaded"],
+            stats["attachments_skipped"],
+            stats["reference_files"],
+        )
+        events = self.run_log.events
+        logger.info(
+            "  Archived: %d | would archive: %d | moved: %d",
+            len(events["archived"]), len(events["would_archive"]), len(events["moved"]),
+        )
+
+    def _format_run_duration(self) -> str:
+        if not self._run_started_at:
+            return "unknown duration"
+        now = datetime.now(timezone.utc)
+        total_seconds = max(0, int((now - self._run_started_at).total_seconds()))
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours}h {minutes}m {seconds}s"
+        if minutes:
+            return f"{minutes}m {seconds}s"
+        return f"{seconds}s"
+
+    # ------------------------------------------------------------------
+    # Filters and vault setup
+    # ------------------------------------------------------------------
+
+    def _should_include_completed(self, task: Dict) -> bool:
+        if not task.get("completed", False):
+            return True
+        if self.settings.completed_within_days is not None:
+            return self._completed_within_days(task.get("completed_at") or "")
+        return self.settings.include_completed
+
+    def _completed_within_days(self, completed_at: str) -> bool:
+        if not completed_at:
+            return False
+        try:
+            parsed = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        delta = datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)
+        return delta.days <= self.settings.completed_within_days
+
+    def _create_gitignore(self) -> None:
+        """Ensure the vault has the exporter .gitignore entries."""
+        path = self.vault_path / ".gitignore"
+        if not path.exists():
+            self.writer.write(path, _GITIGNORE)
+            return
+        existing = path.read_text(encoding="utf-8")
         if "# Asana Obsidian Export" in existing:
-            logger.debug(".gitignore already contains exporter entries.")
             return
-
         separator = "\n" if existing.endswith("\n") else "\n\n"
-        gitignore_path.write_text(existing + separator + block, encoding="utf-8")
-        logger.info("Appended exporter entries to .gitignore at %s.", gitignore_path)
+        self.writer.write(path, existing + separator + _GITIGNORE)
