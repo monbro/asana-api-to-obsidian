@@ -30,7 +30,9 @@ from src.config import (
     ATTACHMENT_CHUNK_SIZE,
     CONTENT_TYPE_MAP,
     HEAD_REQUEST_TIMEOUT,
+    DEPENDENCY_OPT_FIELDS,
     MAX_CONCURRENT_REQUESTS,
+    MIGRATE_FIELD_OPT_FIELDS,
     PAGE_SIZE_MAX,
     RATE_LIMIT_REQUESTS_PER_MINUTE,
     REQUEST_TIMEOUT_SECONDS,
@@ -142,14 +144,25 @@ class AsanaApiClient:
     """
 
     def __init__(
-        self, token: str, requests_per_minute: int = RATE_LIMIT_REQUESTS_PER_MINUTE
+        self,
+        token: str,
+        requests_per_minute: int = RATE_LIMIT_REQUESTS_PER_MINUTE,
+        field_details: bool = False,
+        dependencies: bool = False,
     ) -> None:
         """Initialise with an Asana Personal Access Token.
 
         Args:
             token: Asana PAT (starts with ``1/``).
             requests_per_minute: Global rate limit for this client.
+            field_details: Also request the typed values of custom fields.
+            dependencies: Also request what tasks depend on.
         """
+        fields = [MIGRATE_FIELD_OPT_FIELDS] if field_details else []
+        self._subtask_fields = ",".join([SUBTASK_OPT_FIELDS, *fields])
+        if dependencies:
+            fields.append(DEPENDENCY_OPT_FIELDS)
+        self._task_fields = ",".join([TASK_OPT_FIELDS, *fields])
         self._limiter = RateLimiter(requests_per_minute, MAX_CONCURRENT_REQUESTS)
         self._stats = {"requests": 0, "retries": 0, "rate_limited": 0}
         self._stats_lock = threading.Lock()
@@ -368,7 +381,7 @@ class AsanaApiClient:
     def get_user_info(self) -> Dict:
         """Return the authenticated user object."""
         return self._get_data(
-            "users/me", {"opt_fields": "name,workspaces,workspaces.name"}
+            "users/me", {"opt_fields": "name,email,workspaces,workspaces.name"}
         )
 
     def get_workspaces(self) -> List[Dict]:
@@ -424,20 +437,20 @@ class AsanaApiClient:
         )
         return self._get_paginated(
             f"user_task_lists/{task_list['gid']}/tasks",
-            {"opt_fields": TASK_OPT_FIELDS},
+            {"opt_fields": self._task_fields},
         )
 
     def get_project_tasks(self, project_id: str) -> List[Dict]:
         """Return all tasks (with full opt_fields) for *project_id*."""
         return self._get_paginated(
             f"projects/{project_id}/tasks",
-            {"opt_fields": TASK_OPT_FIELDS},
+            {"opt_fields": self._task_fields},
         )
 
     def get_task_details(self, task_id: str) -> Optional[Dict]:
         """Return the full task object, or ``None`` if the task no longer exists."""
         try:
-            return self._get_data(f"tasks/{task_id}", {"opt_fields": TASK_OPT_FIELDS})
+            return self._get_data(f"tasks/{task_id}", {"opt_fields": self._task_fields})
         except AsanaApiError as exc:
             if exc.status == 404:
                 return None
@@ -465,7 +478,7 @@ class AsanaApiClient:
         """Return direct subtasks of *task_id*."""
         return self._get_paginated(
             f"tasks/{task_id}/subtasks",
-            {"opt_fields": SUBTASK_OPT_FIELDS},
+            {"opt_fields": self._subtask_fields},
         )
 
     def get_project_sections(self, project_id: str) -> List[Dict]:

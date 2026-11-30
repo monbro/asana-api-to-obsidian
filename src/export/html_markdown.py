@@ -9,6 +9,8 @@ import re
 from html.parser import HTMLParser
 from typing import List, Optional, Union
 
+from src.export.links import parse_asana_url
+
 _VOID = frozenset({"br", "hr", "img"})
 _EMPHASIS = {"strong": "**", "b": "**", "em": "*", "i": "*", "s": "~~", "strike": "~~"}
 # Headings must stay below the "## " sections of the exported file
@@ -51,20 +53,40 @@ def _block(text: str) -> str:
     return f"\n\n{text}\n\n"
 
 
-def _render(node: Union[_Node, str]) -> str:
+def _mention(node: _Node, inner: str, people: bool) -> Optional[str]:
+    """Handle Asana @-mentions; ``None`` for an ordinary link."""
+    kind = node.attrs.get("data-asana-type")
+    if kind == "user" and not people:
+        return "Person" if re.search(r"\w@\w", inner) else inner
+    gid = node.attrs.get("data-asana-gid")
+    href = node.attrs.get("href") or ""
+    if kind in ("task", "project") and gid and not people:
+        parsed = parse_asana_url(href)
+        if parsed != (kind, gid):
+            url = f"https://app.asana.com/0/0/{gid}" if kind == "task" else (
+                f"https://app.asana.com/0/{gid}/list"
+            )
+            return _link(inner, url)
+    return None
+
+
+def _render(node: Union[_Node, str], people: bool = True) -> str:
     if isinstance(node, str):
         return node
     tag = node.tag
     if tag in ("ul", "ol"):
-        return _block(_render_list(node))
+        return _block(_render_list(node, people))
     if tag == "table":
-        return _block(_render_table(node))
-    inner = "".join(_render(child) for child in node.children)
+        return _block(_render_table(node, people))
+    inner = "".join(_render(child, people) for child in node.children)
     if tag in _EMPHASIS:
         return _wrap(inner, _EMPHASIS[tag])
     if tag == "u":
         return f"<u>{inner}</u>" if inner.strip() else inner
     if tag == "a":
+        mention = _mention(node, inner, people)
+        if mention is not None:
+            return mention
         return _link(inner, node.attrs.get("href"))
     if tag in _HEADINGS:
         return _block(f"{_HEADINGS[tag]} {' '.join(inner.split())}")
@@ -103,7 +125,7 @@ def _link(text: str, href: Optional[str]) -> str:
     return f"[{label}](<{href}>)"
 
 
-def _render_list(node: _Node) -> str:
+def _render_list(node: _Node, people: bool) -> str:
     lines = []
     number = 0
     for child in node.children:
@@ -112,18 +134,18 @@ def _render_list(node: _Node) -> str:
                 lines.append(child.strip())
             continue
         if child.tag in ("ul", "ol"):
-            lines += [f"    {line}" for line in _render_list(child).split("\n")]
+            lines += [f"    {line}" for line in _render_list(child, people).split("\n")]
             continue
         number += 1
         marker = f"{number}." if node.tag == "ol" else "-"
-        text = "".join(_render(c) for c in child.children).strip()
+        text = "".join(_render(c, people) for c in child.children).strip()
         first, *rest = [line for line in text.split("\n") if line.strip()] or [""]
         lines.append(f"{marker} {first}")
         lines += [f"    {line}" for line in rest]
     return "\n".join(lines)
 
 
-def _render_table(node: _Node) -> str:
+def _render_table(node: _Node, people: bool) -> str:
     rows: List[List[str]] = []
 
     def collect(current: _Node) -> None:
@@ -133,7 +155,7 @@ def _render_table(node: _Node) -> str:
             if child.tag == "tr":
                 cells = [c for c in child.children if isinstance(c, _Node)]
                 rows.append(
-                    [" ".join(_render(c).split()).replace("|", "\\|") for c in cells]
+                    [" ".join(_render(c, people).split()).replace("|", "\\|") for c in cells]
                 )
             else:
                 collect(child)
@@ -147,22 +169,22 @@ def _render_table(node: _Node) -> str:
     return "\n".join(lines)
 
 
-def html_to_markdown(html: str) -> str:
+def html_to_markdown(html: str, people: bool = True) -> str:
     """Return *html* as Markdown."""
     builder = _TreeBuilder()
     builder.feed(html)
     builder.close()
-    text = _render(builder.root)
+    text = _render(builder.root, people)
     # At most one empty line, except inside code blocks
     parts = re.split(r"(^```\n.*?^```)", text, flags=re.MULTILINE | re.DOTALL)
     parts[::2] = [re.sub(r"\n[ \t]*(?:\n[ \t]*)+\n", "\n\n", part) for part in parts[::2]]
     return "".join(parts).strip()
 
 
-def rich_text(html: Optional[str], plain: Optional[str]) -> str:
+def rich_text(html: Optional[str], plain: Optional[str], people: bool = True) -> str:
     """Return the Markdown of *html*, or *plain* if there is no usable HTML."""
     if html:
-        converted = html_to_markdown(html)
+        converted = html_to_markdown(html, people)
         if converted:
             return converted
     return (plain or "").strip()

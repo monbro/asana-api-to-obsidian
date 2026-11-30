@@ -14,6 +14,92 @@ ENHANCER_FIELDS = ("tags", "related")
 _FRONTMATTER = re.compile(r"\A---\n(.*?)^---\n", re.DOTALL | re.MULTILINE)
 
 
+# Property names a custom field must not take in a migrated vault
+_RESERVED = frozenset({
+    "asana_gid", "asana_url", "asana_project_gid", "asana_tags", "type", "status",
+    "project", "section", "assignee", "due", "start", "done", "created", "modified",
+    "completed_at", "removed_detected_at", "original_project", "tags", "related",
+    "cover", "blocked_by", "blocks", "title", "aliases", "cssclasses",
+})
+
+
+def property_name(field_name: str) -> str:
+    """``"Aufwand Stunden"`` → ``"aufwand_stunden"``."""
+    key = "_".join(field_name.lower().split())
+    return f"feld_{key}" if key in _RESERVED else key
+
+
+def _field_value(field: Dict[str, Any]) -> Any:
+    kind = field.get("resource_subtype") or field.get("type")
+    if kind == "people":
+        return None
+    if kind == "number" and field.get("number_value") is not None:
+        return field["number_value"]
+    if kind == "date" and field.get("date_value"):
+        value = field["date_value"]
+        return _as_date((value.get("date") or value.get("date_time") or "")[:10])
+    if kind == "multi_enum":
+        return [v["name"] for v in field.get("multi_enum_values") or [] if v.get("name")]
+    if kind == "enum" and field.get("enum_value"):
+        return field["enum_value"].get("name")
+    return field.get("display_value") or field.get("text_value")
+
+
+def flat_fields(custom_fields: Optional[list]) -> Dict[str, Any]:
+    """Return one property per custom field that has a value."""
+    result: Dict[str, Any] = {}
+    for field in custom_fields or []:
+        value = _field_value(field)
+        if not field.get("name") or value in (None, "", []):
+            continue
+        base = key = property_name(field["name"])
+        counter = 1
+        while key in result:
+            counter += 1
+            key = f"{base}_{counter}"
+        result[key] = value
+    return result
+
+
+def build_migrate_frontmatter(
+    task: Dict[str, Any],
+    project_name: str,
+    section: Optional[str],
+    kind: str = "task",
+    cover: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Frontmatter of a migrated file: no persons, one property per field."""
+    due = task.get("due_on") or (task.get("due_at") or "")[:10]
+    status = "completed" if task.get("completed") else "open"
+    data = {
+        "asana_gid": str(task.get("gid") or "") or None,
+        "asana_url": task.get("permalink_url") or None,
+        "type": kind,
+        "status": None if kind == "note" else status,
+        "project": project_name or None,
+        "section": section or None,
+        "due": _as_date(due),
+        "start": _as_date(task.get("start_on") or (task.get("start_at") or "")[:10]),
+        "done": _as_date((task.get("completed_at") or "")[:10]),
+        "created": task.get("created_at") or None,
+        "modified": task.get("modified_at") or None,
+        "completed_at": task.get("completed_at") or None,
+        "tags": [
+            "-".join(t["name"].split()).replace("#", "")
+            for t in task.get("tags") or [] if t.get("name")
+        ],
+        "cover": cover,
+        **flat_fields(task.get("custom_fields")),
+    }
+    for key, source in (("blocked_by", "dependencies"), ("blocks", "dependents")):
+        # Turned into wikilinks after all tasks are written
+        data[key] = [
+            f"https://app.asana.com/0/0/{d['gid']}"
+            for d in task.get(source) or [] if d.get("gid")
+        ]
+    return {k: v for k, v in data.items() if v not in (None, "", [], {})}
+
+
 def build_task_frontmatter(
     task: Dict[str, Any],
     project_name: str,

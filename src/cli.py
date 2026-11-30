@@ -28,7 +28,14 @@ from src.config import (
 )
 from src.export.exporter import AsanaExporter, ExportResult
 from src.export.lock import LockedError, RunLock
-from src.export.state import StateCorruptError
+from src.export.mode import (
+    MIGRATE,
+    MODES,
+    ExportProfile,
+    ModeMismatchError,
+    resolve_mode,
+)
+from src.export.state import StateCorruptError, stored_mode
 from src.utils.logging_config import close_log_file, configure_logging, rotate_logs
 from src.vault.enhancer import ALL_CATEGORIES, CLIENT_CATEGORIES, VaultEnhancer
 from src.verify import run_checks
@@ -74,10 +81,16 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--project", help="Only the project with this name.")
     export.add_argument("--workspace", help="Workspace name or GID.")
     export.add_argument(
+        "--mode",
+        choices=MODES,
+        help="mirror: copy of Asana (default). migrate: Obsidian becomes the new "
+        "home; the files are yours.",
+    )
+    export.add_argument(
         "--conflict-policy",
         choices=["overwrite", "skip", "copy"],
-        default="overwrite",
-        help="What to do with locally edited files (default: overwrite).",
+        help="What to do with locally edited files (default: overwrite, "
+        "in migrate mode: skip).",
     )
     export.add_argument(
         "--include-completed", action="store_true", help="Include completed tasks."
@@ -183,8 +196,26 @@ def _export(args: argparse.Namespace) -> int:
         )
         return EXIT_CODES[ExportResult.FATAL]
     vault = Path(args.vault)
+    # Fail on a broken configuration before anything is exported
+    config = load_vault_config(vault, args.config)
+    stored = stored_mode(vault)
+    try:
+        mode = resolve_mode(args.mode or config.mode, stored, args.rebuild_state)
+    except ModeMismatchError as exc:
+        print(f"Falscher Modus für dieses Vault: {exc}", file=sys.stderr)
+        return EXIT_CODES[ExportResult.FATAL]
+    if not ExportProfile.for_mode(mode).zones:
+        for flag, given in (("--no-frontmatter", args.no_frontmatter), ("--enhance", args.enhance)):
+            if given:
+                print(f"{flag} geht nicht mit --mode {MIGRATE}.", file=sys.stderr)
+                return EXIT_CODES[ExportResult.FATAL]
     settings = ExporterSettings(
         token=token,
+        mode=mode,
+        own_accounts=config.own_accounts,
+        note_projects=config.note_projects,
+        task_projects=config.task_projects,
+        note_min_chars=config.note_min_chars,
         vault_path=vault,
         debug=args.debug,
         project_filter=args.project,
@@ -204,8 +235,6 @@ def _export(args: argparse.Namespace) -> int:
         apply_archive=args.apply_archive,
         archive_completed=args.archive_completed,
     )
-    # Fail on a broken configuration before anything is exported
-    config = load_vault_config(vault, args.config)
 
     if settings.dry_run:  # no lock, no log file: nothing may be written
         configure_logging(logging.DEBUG if args.debug else logging.INFO)
@@ -251,6 +280,14 @@ def _enhance(args: argparse.Namespace) -> int:
     if not vault.exists():
         print(f"Vault path does not exist: {vault}", file=sys.stderr)
         return 1
+    mode = stored_mode(vault)
+    if mode and not ExportProfile.for_mode(mode).zones:
+        print(
+            "Dieses Vault wurde mit --mode migrate exportiert. Die Dateien gehören "
+            "dir; der Enhancer ändert dort nichts.",
+            file=sys.stderr,
+        )
+        return 2
     if args.category and args.client_categories:
         print("Use either --category or --client-categories, not both.", file=sys.stderr)
         return 2

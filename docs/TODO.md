@@ -33,6 +33,32 @@ Logs und Berichte können Task-Namen, Kundennamen und signierte Download-Links e
 
 Bis dahin den Export nicht als einzige Sicherung verwenden.
 
+## Umzugs-Modus
+
+Umgesetzt nach [plans/04-umzug.md](plans/04-umzug.md) (Branch `umzugs-modus`), bisher nur gegen die Fake-API getestet.
+
+In Obsidian prüfen:
+
+- [ ] `Board.base` öffnen und eine Karte verschieben: `section` in der Datei ändert sich.
+- [ ] Das in der Projekt-`README.md` eingebettete Board zeigt nur dieses Projekt.
+- [ ] `Übersicht.base`: „Ohne Datum“, „Überfällig“ samt Formel `tage_ueberfaellig` und „Erledigt (30 Tage)“ zeigen
+      Treffer ohne Fehlermeldung. Die Doku beschreibt `isEmpty()` auf fehlenden Properties nicht.
+- [ ] Die eingebetteten Ansichten in `Start.md` erscheinen.
+
+Gegen die echte API prüfen (nur mit Freigabe):
+
+- [ ] Lauf mit `--mode migrate`: Werden `dependencies`, `date_value` und `multi_enum_values` akzeptiert und geliefert,
+      auch ohne Premium-Konto?
+- [ ] Ändert eine neue Abhängigkeit `modified_at` beider Tasks? Sonst bleiben `blocked_by`/`blocks` bis `--full-resync` alt.
+- [ ] URL-Form `app.asana.com/1/<workspace>/project/<p>/task/<t>`: in der Doku nicht beschrieben, an echten Links prüfen.
+
+Offene Entscheidungen (vorläufig so umgesetzt):
+
+- [ ] Enhancer: im Umzugs-Modus abgeschaltet. Alternative: an die flachen Properties anpassen.
+- [ ] Erledigen im Board: nur über `status`. Alternative: eigene Spalte „Erledigt“.
+- [ ] Kalender-Plugin wählen; dann Ansicht über `due` in `Übersicht.base` ergänzen (Ansichts-ID aus dessen Quellcode).
+- [ ] Passt der Schwellwert von 300 Zeichen für Notizen? Nach dem ersten Dry-Run entscheiden.
+
 ## Sonstiges
 
 - [ ] Code-Review für CLI, Vault-Scanner, `verify` und Rate-Limiter (am 2026-11-29 unterbrochen).

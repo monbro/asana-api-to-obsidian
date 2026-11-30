@@ -75,6 +75,19 @@ STORY_OPT_FIELDS: str = (
     "resource_subtype,html_text"
 )
 
+# Only requested in migration mode
+MIGRATE_FIELD_OPT_FIELDS: str = (
+    "custom_fields.resource_subtype,custom_fields.date_value,"
+    "custom_fields.multi_enum_values.name,custom_fields.people_value.name,"
+    "custom_fields.people_value.email"
+)
+DEPENDENCY_OPT_FIELDS: str = (
+    "dependencies.gid,dependencies.name,dependents.gid,dependents.name"
+)
+
+NOTE_MIN_CHARS: int = 300
+"""Description length from which an undated task counts as a note."""
+
 # ---------------------------------------------------------------------------
 # File system
 # ---------------------------------------------------------------------------
@@ -152,8 +165,9 @@ class ExporterSettings:
     """When set, only the project whose name matches this string (case-insensitive)
     will be exported. All other projects are skipped."""
 
-    conflict_policy: str = "overwrite"
+    conflict_policy: Optional[str] = None
     """How to handle local edits when the remote task changed.
+    ``None``: ``overwrite`` in mirror mode, ``skip`` in migration mode.
 
     Supported values:
     - "overwrite": replace the local file with remote content.
@@ -203,6 +217,16 @@ class ExporterSettings:
     include_history: bool = False
     """Add Asana's system stories as a collapsed history block."""
 
+    mode: Optional[str] = None
+    """``mirror`` (default) or ``migrate``."""
+
+    own_accounts: Tuple[str, ...] = ()
+    """Names or e-mails of the user's other accounts (migration mode)."""
+
+    note_projects: Tuple[str, ...] = ()
+    task_projects: Tuple[str, ...] = ()
+    note_min_chars: int = NOTE_MIN_CHARS
+
 
 # ---------------------------------------------------------------------------
 # Vault configuration (optional <vault>/.asana2obsidian.toml)
@@ -248,7 +272,17 @@ class VaultConfig:
         "Onboarding Checkliste.md",
         "Willkommensinfo Coaching.md",
     )
+    mode: Optional[str] = None
+    own_accounts: Tuple[str, ...] = ()
+    note_projects: Tuple[str, ...] = ()
+    task_projects: Tuple[str, ...] = ()
+    note_min_chars: int = NOTE_MIN_CHARS
 
+
+# Keys in front of the first section
+_TOP_LEVEL_KEYS = (
+    "mode", "own_accounts", "note_projects", "task_projects", "note_min_chars"
+)
 
 _CONFIG_KEYS = {
     "projects": {
@@ -286,6 +320,11 @@ def load_vault_config(vault_path: Path, path: Optional[Path] = None) -> VaultCon
     defaults = VaultConfig()
     values = {}
     for section, entries in data.items():
+        if section in _TOP_LEVEL_KEYS:
+            values[section] = _check(
+                f"{path}: {section}", entries, getattr(defaults, section)
+            )
+            continue
         keys = _CONFIG_KEYS.get(section)
         if keys is None or not isinstance(entries, dict):
             raise ConfigError(f"{path}: unknown section [{section}]")
@@ -298,6 +337,10 @@ def load_vault_config(vault_path: Path, path: Optional[Path] = None) -> VaultCon
 
 
 def _check(label: str, value, default):
+    if label.endswith(": mode"):
+        if value in ("mirror", "migrate"):
+            return value
+        raise ConfigError(f'{label} must be "mirror" or "migrate"')
     if isinstance(default, tuple):
         if isinstance(value, list) and all(isinstance(v, str) and v for v in value):
             if value or label.endswith("guide_whitelist"):

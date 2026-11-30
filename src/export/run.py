@@ -26,6 +26,7 @@ class Project:
     tasks: List[Dict] = field(default_factory=list)
     sections: List[Dict] = field(default_factory=list)
     status: Optional[Dict] = None
+    statuses: List[Dict] = field(default_factory=list)
 
     @property
     def gid(self) -> str:
@@ -60,6 +61,8 @@ _LISTS = (
     "moved",
     "planned_new",
     "planned_update",
+    "skipped_local",
+    "foreign_people",
 )
 
 

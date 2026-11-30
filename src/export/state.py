@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import STATE_FILENAME
+from src.utils.files import safe_delete
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,8 @@ _DEFAULT_STATE: Dict[str, Any] = {
     "conflicts": [],
     "project_folders": {},
     "workspace_id": None,
+    "mode": None,
+    "reference_hashes": {},
     "last_run": None,
     "last_sync": None,
 }
@@ -40,6 +43,47 @@ _DEFAULT_STATE: Dict[str, Any] = {
 
 class StateCorruptError(RuntimeError):
     """The state file and its backup are both unreadable."""
+
+
+def is_emptied(vault_path: Path) -> bool:
+    """Whether the vault holds no visible file, so its state means nothing.
+
+    A damaged state is not discarded this way: it is reported as usual.
+
+    Hidden files and folders (the state itself, ``.obsidian``) do not count,
+    nor do the run's own logs, which exist before the state is read.
+    """
+    try:
+        ExportState._read(vault_path / STATE_FILENAME)
+    except (ValueError, OSError):
+        return False
+    for folder, subfolders, files in os.walk(vault_path):
+        subfolders[:] = [d for d in subfolders if not d.startswith(".")]
+        if Path(folder).relative_to(vault_path).parts[:2] == ("_Reports", "logs"):
+            continue
+        if any(not name.startswith(".") for name in files):
+            return False
+    return True
+
+
+def stored_mode(vault_path: Path) -> Optional[str]:
+    """Return the mode the vault was exported in, without changing anything.
+
+    States from before the modes existed are mirrors.  A damaged state yields
+    ``None``; loading it will report the damage.  So does an emptied vault.
+    """
+    if is_emptied(vault_path):
+        return None
+    for name in (STATE_FILENAME, f"{STATE_FILENAME}.bak"):
+        path = vault_path / name
+        if not path.is_file():
+            continue
+        try:
+            data = ExportState._read(path)
+        except (ValueError, OSError):
+            continue
+        return data.get("mode") or ("mirror" if data.get("exported_tasks") else None)
+    return None
 
 
 class ExportState:
@@ -73,6 +117,12 @@ class ExportState:
     # ------------------------------------------------------------------
     # Persistence
     # ------------------------------------------------------------------
+
+    def discard_files(self) -> None:
+        """Remove the state files of an emptied vault."""
+        for path in (self._path, self._backup_path):
+            if path.is_file():
+                safe_delete(path, dry_run=False, expendable=True)
 
     def load(self) -> None:
         """Load state from disk.
@@ -234,6 +284,16 @@ class ExportState:
         with self._lock:
             self._data["workspace_id"] = value
 
+    @property
+    def mode(self) -> Optional[str]:
+        with self._lock:
+            return self._data["mode"]
+
+    @mode.setter
+    def mode(self, value: str) -> None:
+        with self._lock:
+            self._data["mode"] = value
+
     def relocate(self, old_folder: str, new_folder: str) -> None:
         """Adjust stored paths after a whole folder was moved."""
         prefix = f"{old_folder}/"
@@ -285,6 +345,14 @@ class ExportState:
     def remove_reference(self, task_id: str, project_id: str) -> None:
         with self._lock:
             self._data["reference_files"].pop(f"{task_id}:{project_id}", None)
+
+    def get_reference_hash(self, task_id: str, project_id: str) -> Optional[str]:
+        with self._lock:
+            return self._data["reference_hashes"].get(f"{task_id}:{project_id}")
+
+    def set_reference_hash(self, task_id: str, project_id: str, value: str) -> None:
+        with self._lock:
+            self._data["reference_hashes"][f"{task_id}:{project_id}"] = value
 
     def set_reference_path(self, task_id: str, project_id: str, path: str) -> None:
         with self._lock:

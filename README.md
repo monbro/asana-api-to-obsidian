@@ -47,14 +47,15 @@ python3 -m src.cli export --vault ~/Obsidian/Asana --enhance
 
 | Option | Wirkung |
 |---|---|
-| `--dry-run` | Liest aus Asana, schreibt nichts; listet „neu“, „würde aktualisiert“, „würde archiviert“ |
+| `--mode mirror\|migrate` | `mirror` (Standard): Kopie von Asana. `migrate`: siehe [Umzug nach Obsidian](#umzug-nach-obsidian) |
+| `--dry-run` | Liest aus Asana, schreibt nichts; zeigt den Modus und listet „neu“, „würde aktualisiert“, „würde archiviert“ |
 | `--project NAME` | Nur dieses Projekt |
 | `--workspace NAME\|GID` | Pflicht, wenn du mehrere Workspaces hast |
 | `--include-completed`, `--completed-days N` | Erledigte Tasks aufnehmen (alle bzw. der letzten N Tage) |
 | `--include-archived` | Archivierte Projekte nach `_Archive/Projects/` exportieren |
 | `--include-history` | Asana-Verlauf als eingeklappten Block |
 | `--subtask-depth N` | Eingebettete Unteraufgaben-Ebenen (Standard 2) |
-| `--conflict-policy overwrite\|skip\|copy` | Umgang mit lokal bearbeiteten Dateien (Standard `overwrite`) |
+| `--conflict-policy overwrite\|skip\|copy` | Umgang mit lokal bearbeiteten Dateien (Standard `overwrite`, im Umzugs-Modus `skip`) |
 | `--apply-archive` | In Asana Entferntes wirklich ins Archiv verschieben |
 | `--archive-completed` | Zusätzlich Erledigtes archivieren (mit `--apply-archive`) |
 | `--full-resync` | Alle Tasks neu schreiben, Dateien bleiben an ihrem Ort |
@@ -64,6 +65,75 @@ python3 -m src.cli export --vault ~/Obsidian/Asana --enhance
 | `--config PFAD` | Andere Konfigurationsdatei |
 | `--enhance` | Danach den Enhancer ausführen |
 | `--debug` | Ausführliches Log |
+
+## Umzug nach Obsidian
+
+Mit `--mode migrate` wird Obsidian das neue Zuhause: Die Dateien gehören dir und sind zum Arbeiten gebaut. Asana wird
+auch hier nur gelesen. Alles in den Abschnitten danach beschreibt den Spiegel-Modus, soweit hier nichts anderes steht.
+
+### Ablauf
+
+1. Probelauf in einen **neuen** Ordner. Er zeigt je Projekt, was als Notiz und was als Task eingestuft würde:
+
+   ```bash
+   python3 -m src.cli export --vault ~/Obsidian/Zuhause --mode migrate --include-completed --dry-run
+   ```
+
+2. Einstufung bei Bedarf in `<Vault>/.asana2obsidian.toml` anpassen (siehe unten).
+3. Derselbe Befehl ohne `--dry-run`. Weitere Läufe holen Neues aus Asana nach und überschreiben nichts, was du
+   bearbeitet hast.
+4. Wenn du Asana nicht mehr benutzt, exportierst du einfach nicht mehr. Einen Abschluss-Befehl gibt es nicht.
+
+Ein Vault gehört zu einem Modus. Ein Lauf im anderen Modus bricht mit Exit-Code 2 ab, ohne etwas zu schreiben.
+Hast du den Ordner geleert, beginnt der nächste Lauf von vorn, auch im anderen Modus: Liegt darin keine sichtbare Datei
+mehr (versteckte wie `.obsidian` und der State zählen nicht), verwirft das Tool den alten State. Damit
+du `--mode migrate` nicht jedes Mal angeben musst, trage `mode = "migrate"` in die Konfigurationsdatei ein.
+
+### Was anders ist
+
+- **Keine geschützten Bereiche:** Die ganze Datei gehört dir. Jede Änderung (auch an `tags`) zählt als Bearbeitung.
+  Hat sich der Task in Asana geändert, bleibt die Datei trotzdem unberührt und steht im Bericht. Der neue Stand wird
+  dann nicht übernommen; `--conflict-policy copy` legt ihn als zweite Datei daneben.
+- **Ohne Asana-Ballast:** keine Statuszeile, kein Details-Block, kein Link „In Asana öffnen“, keine „Eigenen Notizen“.
+  `asana_gid` und `asana_url` bleiben im Frontmatter.
+- **Ohne Personen:** keine Zuständigen, Follower, Ersteller, Kommentar-Autoren, Personenfelder und kein
+  System-Verlauf (`--include-history` hat keine Wirkung); auch in `_Data/` nicht. @-Erwähnungen werden zu Text. Was du
+  selbst in Texte geschrieben hast, bleibt. Kommen Personen vor, die nicht zu deinen Konten gehören (`own_accounts`),
+  nennt der Bericht ihre Namen.
+- **Properties:** je eigenes Feld eine eigene Property (`Aufwand Stunden` → `aufwand_stunden`; bei Namensgleichheit mit
+  einer festen Property mit Präfix `feld_`), Asana-Tags als `tags`, dazu `done`, `cover` (erstes Bild), `blocked_by`
+  und `blocks` (Abhängigkeiten; je nach Asana-Tarif nicht vorhanden).
+- **Wikilinks:** Asana-Links auf exportierte Tasks und Projekte werden zu Wikilinks. Verschiebt das Tool eine Datei,
+  passt es die Links in unbearbeiteten Dateien an.
+- **`type: note` oder `type: task`:** Eine Notiz hat keinen `status` und fehlt in den To-do-Ansichten. Zuerst zählen
+  `note_projects` und `task_projects`; sonst ist eine Notiz ein offener Eintrag ohne Fälligkeit, Start und
+  Unteraufgaben mit mindestens `note_min_chars` (300) Zeichen Beschreibung.
+- **Unteraufgaben** im Format des Plugins „Tasks“ (`- [ ] Titel 🛫 2026-12-01 📅 2026-12-15`, erledigt mit `✅`).
+- **Projektordner:** `Board.base` (Kanban und Tabelle) und eine `README.md` mit Beschreibung, allen Status-Updates und
+  dem eingebetteten Board. Beide werden nur einmal angelegt. Es gibt keine `INDEX.md`.
+- **Startseite:** `Start.md` mit „Heute“, „Überfällig“, „Nächste 7 Tage“, Projekten und zuletzt Geändertem; einmal
+  angelegt. Später hinzugekommene Projekte trägst du selbst ein.
+- **Nicht verfügbar:** `enhance`, `--enhance` und `--no-frontmatter`.
+
+### Obsidian einrichten
+
+- **Kanban:** nativ in Bases ab Obsidian 1.14. Verschiebst du eine Karte, ändert Obsidian `section` in der Datei.
+  Erledigt wird ein Task über `status: completed` (z. B. in der Tabellen-Ansicht); er verschwindet dann aus dem Board.
+  Für „Erledigt (30 Tage)“ zusätzlich `done` setzen.
+- **Kalender:** nicht nativ. Es gibt die Community-Plugins „Calendar Bases“ und „Bases Calendar“. Nach der Installation
+  fügst du in `Übersicht.base` eine Ansicht dieses Typs über `due` hinzu. Das Tool legt keine an.
+- **Startseite:** Community-Plugin „Homepage“ installieren und auf `Start` zeigen lassen.
+- **Smart Connections:** in den Einstellungen die Ordner `_Data`, `_Reports`, `_Backups`, `_Archive` und alle
+  `attachments`-Ordner ausschließen.
+- **Tasks** (optional): wertet die Daten der Unteraufgaben aus.
+
+Das Tool schreibt nichts unter `.obsidian/`.
+
+### Grenzen
+
+- Ein Task in mehreren Projekten steht nur im Board seines ersten Projekts; in den anderen liegt eine Verweisdatei.
+- Wiederholungsregeln von Tasks werden nicht übernommen.
+- Nach `--rebuild-state` gilt jede vorhandene Datei als bearbeitet und wird nicht mehr aktualisiert.
 
 ## Was im Vault landet
 
@@ -217,7 +287,7 @@ gleichzeitig laufen; ein verwaistes Lock wird automatisch übernommen.
 ## Entwicklung
 
 ```bash
-python3 -m pytest tests/ -q     # 229 Tests, ausschließlich gegen eine Fake-API
+python3 -m pytest tests/ -q     # 288 Tests, ausschließlich gegen eine Fake-API
 ```
 
 ```
@@ -227,7 +297,8 @@ src/
 ├── verify.py           # Prüfungen vor dem Export
 ├── api/                # client.py (HTTP, read-only), rate_limiter.py
 ├── export/             # exporter, archiver, writer, run, state, gid_index,
-│                       # formatter, frontmatter, zones, lock
+│                       # formatter, frontmatter, zones, lock,
+│                       # mode, links, people, classify, overview
 ├── vault/              # scanner, enhancer, cleanup, safety
 └── utils/              # files, logging_config
 tests/                  # inkl. fakes/fake_asana.py
@@ -249,7 +320,7 @@ Regeln für KI-Agenten: [CLAUDE.md](CLAUDE.md). Offene Punkte: [docs/TODO.md](do
 - Token nicht ins Git-Repository; `.env` steht in `.gitignore`.
 - Der Token wird nur an `https://app.asana.com` gesendet, nicht an Datei-Speicher.
 - Verschiebende und löschende Aktionen sind standardmäßig Probeläufe und sichern vorher nach `_Backups/`.
-- Task-Dateien enthalten alle Asana-Inhalte inklusive E-Mail-Adressen. Den Vault entsprechend schützen.
+- Im Spiegel-Modus enthalten Task-Dateien alle Asana-Inhalte inklusive E-Mail-Adressen. Den Vault entsprechend schützen.
 
 ## Changelog
 

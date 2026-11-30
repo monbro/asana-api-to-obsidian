@@ -176,6 +176,7 @@ def assert_no_dead_links(vault: Path) -> None:
             continue
         text = _CODE_BLOCK.sub("", path.read_text(encoding="utf-8"))
         for target in _WIKILINK.findall(text):
+            target = target.split("#")[0]  # a heading or a view of a base
             candidate = vault / target
             if not (candidate.is_file() or (vault / f"{target}.md").is_file()):
                 dead.append(f"{path.relative_to(vault)}: {target}")

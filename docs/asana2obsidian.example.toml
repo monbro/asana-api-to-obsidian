@@ -1,5 +1,12 @@
 # Beispiel für <vault>/.asana2obsidian.toml (alle Werte sind die Standardwerte).
 
+# Die folgenden Schlüssel gehören vor den ersten Abschnitt. Alle sind optional, deshalb auskommentiert.
+# mode = "migrate"                      # Standard "mirror"; --mode geht vor
+# own_accounts = ["zweit@example.com"]  # weitere eigene Konten (Name oder E-Mail); das Konto des Tokens zählt immer
+# note_projects = ["Wissen"]            # alles darin ist type: note
+# task_projects = ["_ Next"]            # alles darin ist type: task
+# note_min_chars = 300                  # Heuristik für die übrigen Projekte
+
 # Namen der Projektordner im Vault. Wo genau ein Ordner gebraucht wird, zählt der erste Eintrag.
 [projects]
 active = ["_ Next", "_ Inbox (Business)", "_ Scheduled"]

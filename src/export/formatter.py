@@ -17,15 +17,24 @@ from typing import Any, Dict, List, Optional
 from src.api.client import story_kind
 from src.config import SUBTASK_FETCH_DEPTH
 from src.export.frontmatter import (
+    build_migrate_frontmatter,
     build_task_frontmatter,
     render_frontmatter,
     without_empty,
 )
 from src.export.html_markdown import rich_text
+from src.export.links import LINK_PROPERTIES
+from src.export.mode import MIRROR, ExportProfile
 from src.export.zones import ENHANCER_ZONE, USER_ZONE
 from src.utils.files import sanitize_filename
 
 logger = logging.getLogger(__name__)
+
+_IMAGE_SUFFIXES = frozenset({".avif", ".bmp", ".gif", ".jpg", ".jpeg", ".png", ".svg", ".webp"})
+
+
+def is_image(path: str) -> bool:
+    return Path(path).suffix.lower() in _IMAGE_SUFFIXES
 
 
 def scope_to_project(task: Dict[str, Any], project_gid: str) -> Dict[str, Any]:
@@ -46,6 +55,9 @@ class MarkdownFormatter:
     All methods are pure: same inputs always produce the same output.
     """
 
+    def __init__(self, profile: Optional[ExportProfile] = None) -> None:
+        self.profile = profile or ExportProfile.for_mode(MIRROR)
+
     # ------------------------------------------------------------------
     # Public interface
     # ------------------------------------------------------------------
@@ -64,6 +76,7 @@ class MarkdownFormatter:
         subtask_depth: int = SUBTASK_FETCH_DEPTH,
         subtask_stories: Optional[Dict[str, List[Dict]]] = None,
         data_path: Optional[str] = None,
+        kind: str = "task",
     ) -> str:
         """Format a full task as Obsidian markdown.
 
@@ -88,15 +101,15 @@ class MarkdownFormatter:
         subtasks = subtasks or []
         nested_subtasks = nested_subtasks or {}
 
-        blocks = [
-            f"# {task.get('name', 'Untitled')}",
-            self._status_line(task),
-        ]
-        description = rich_text(task.get("html_notes"), task.get("notes"))
+        profile = self.profile
+        blocks = [f"# {task.get('name', 'Untitled')}"]
+        if profile.status_line:
+            blocks.append(self._status_line(task))
+        description = self._rich_text(task.get("html_notes"), task.get("notes"))
         if description:
             blocks.append(f"## Beschreibung\n\n{description}")
         fields = self._custom_field_lines(task.get("custom_fields"))
-        if fields:
+        if fields and not profile.flat_fields:
             blocks.append("## Felder\n\n" + "\n".join(fields))
         if downloaded_attachments:
             lines = [self._attachment_line(a) for a in downloaded_attachments]
@@ -118,16 +131,44 @@ class MarkdownFormatter:
         comments = self._comment_blocks(stories or [])
         if comments:
             blocks.append("## Kommentare\n\n" + "\n\n".join(comments))
-        blocks.append(self._history_block(history or []))
-        blocks.append(self._details_block(task, project_name, data_path))
+        if profile.people:  # system stories are about who did what
+            blocks.append(self._history_block(history or []))
+        if profile.details_block:
+            blocks.append(self._details_block(task, project_name, data_path))
 
         head = ""
         if frontmatter:
             head = render_frontmatter(
-                build_task_frontmatter(task, project_name, self._section_name(task))
+                self._frontmatter(
+                    task, project_name, kind, self._cover(downloaded_attachments)
+                )
             )
         body = "\n\n".join(block for block in blocks if block)
+        if not profile.zones:
+            return f"{head}{body}\n"
         return f"{head}{body}\n\n{ENHANCER_ZONE}\n{USER_ZONE}"
+
+    def _frontmatter(
+        self,
+        task: Dict[str, Any],
+        project_name: str,
+        kind: str,
+        cover: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        section = self._section_name(task)
+        if not self.profile.flat_fields:
+            return build_task_frontmatter(task, project_name, section, kind)
+        return build_migrate_frontmatter(task, project_name, section, kind, cover)
+
+    @staticmethod
+    def _cover(attachments: Optional[List[Dict[str, str]]]) -> Optional[str]:
+        for attachment in attachments or []:
+            if "path" in attachment and is_image(attachment["path"]):
+                return f"[[{attachment['path']}]]"
+        return None
+
+    def _rich_text(self, html: Optional[str], plain: Optional[str]) -> str:
+        return rich_text(html, plain, self.profile.people)
 
     def _history_block(self, history: List[Dict]) -> str:
         if not history:
@@ -200,27 +241,35 @@ class MarkdownFormatter:
         """
         gid = subtask.get("gid", "")
         done = subtask.get("completed", False)
+        tasks_plugin = self.profile.tasks_plugin
         parts = [f"- [{'x' if done else ' '}] {' '.join((subtask.get('name') or 'Untitled').split())}"]
         due = subtask.get("due_on") or subtask.get("due_at")
-        if due:
-            parts.append(f"📅 {self._date(due)}")
-        assignee = (subtask.get("assignee") or {}).get("name")
-        if assignee:
-            parts.append(f"👤 {assignee}")
-        if subtask.get("permalink_url"):
-            parts.append(f"[↗]({subtask['permalink_url']})")
+        if not tasks_plugin:
+            if due:
+                parts.append(f"📅 {self._date(due)}")
+            assignee = (subtask.get("assignee") or {}).get("name")
+            if assignee:
+                parts.append(f"👤 {assignee}")
+            if subtask.get("permalink_url"):
+                parts.append(f"[↗]({subtask['permalink_url']})")
 
         children: List[str] = []
-        if done and subtask.get("completed_at"):
+        if done and subtask.get("completed_at") and not tasks_plugin:
             by = (subtask.get("completed_by") or {}).get("name")
             children.append(
                 f"Erledigt am {self._date(subtask['completed_at'])}"
                 + (f" von {by}" if by else "")
             )
-        description = rich_text(subtask.get("html_notes"), subtask.get("notes"))
+        description = self._rich_text(subtask.get("html_notes"), subtask.get("notes"))
         if description:
             children += description.split("\n")
-        children += self._custom_field_lines(subtask.get("custom_fields"))
+        custom_fields = subtask.get("custom_fields")
+        if not self.profile.people:
+            custom_fields = [
+                f for f in custom_fields or []
+                if "people" not in (f.get("resource_subtype"), f.get("type"))
+            ]
+        children += self._custom_field_lines(custom_fields)
         children += [self._attachment_line(a) for a in downloaded_attachments or []]
         for block in self._comment_blocks((subtask_stories or {}).get(gid) or []):
             # The empty line keeps adjacent callouts apart
@@ -236,7 +285,17 @@ class MarkdownFormatter:
                 subtask_stories=subtask_stories,
             )
 
-        return [" · ".join(parts)] + [f"    {line}".rstrip() for line in children]
+        if tasks_plugin:
+            # The plugin reads these signifiers at the end of the line
+            for emoji, value in (
+                ("🛫", subtask.get("start_on") or subtask.get("start_at")),
+                ("📅", due),
+                ("✅", done and subtask.get("completed_at")),
+            ):
+                if value:
+                    parts.append(f"{emoji} {value[:10]}")
+        separator = " " if tasks_plugin else " · "
+        return [separator.join(parts)] + [f"    {line}".rstrip() for line in children]
 
     def format_reference_file(
         self,
@@ -264,20 +323,21 @@ class MarkdownFormatter:
             url = task.get("permalink_url") or f"https://app.asana.com/0/0/{task.get('gid')}"
             main_link = f"[{self.link_text(primary_project_name)} (nur in Asana)]({url})"
 
-        data = build_task_frontmatter(
-            task, current_project_name, self._section_name(task), kind="reference"
-        )
+        data = self._frontmatter(task, current_project_name, "reference")
+        for key in LINK_PROPERTIES:  # they belong to the main file
+            data.pop(key, None)
         data["asana_project_gid"] = current_project_gid or None
         data["original_project"] = primary_project_name
 
-        return f"""{render_frontmatter(without_empty(data))}
+        content = f"""{render_frontmatter(without_empty(data))}
 # {task_name}
 
 > [!info] Verweis auf eine Aufgabe in einem anderen Projekt
 > Die vollständige Datei: {main_link}
-
-{self._status_line(task)}
 """
+        if self.profile.status_line:
+            content += f"\n{self._status_line(task)}\n"
+        return content
 
     def format_project_index(
         self,
@@ -397,6 +457,45 @@ class MarkdownFormatter:
         content += "📋 See **INDEX.md** for a complete task overview organized by status.\n"
         return content
 
+    def format_migrate_readme(
+        self,
+        project: Dict[str, Any],
+        statuses: List[Dict[str, Any]],
+        board_path: str,
+    ) -> str:
+        """The project page of a migrated vault: written once, then the user's.
+
+        Args:
+            project:    Project dict.
+            statuses:   All status updates.
+            board_path: Vault-relative path of the project's ``.base`` file.
+        """
+        name = project.get("name", "Untitled")
+        data = {
+            "asana_gid": str(project.get("gid") or "") or None,
+            "type": "project",
+            "title": name,
+            "created": (project.get("created_at") or "")[:10] or None,
+        }
+        blocks = [f"# {name}", (project.get("notes") or "").strip()]
+        if statuses:
+            blocks.append("## Status-Updates")
+        for status in sorted(
+            statuses, key=lambda s: s.get("created_at") or "", reverse=True
+        ):
+            heading = " · ".join(
+                part for part in (
+                    (status.get("created_at") or "")[:10],
+                    " ".join((status.get("title") or "").split()),
+                    status.get("status_type"),
+                ) if part
+            )
+            blocks.append(f"### {heading}")
+            blocks.append((status.get("text") or "").strip())
+        blocks.append(f"## Board\n\n![[{board_path}]]")
+        body = "\n\n".join(block for block in blocks if block)
+        return f"{render_frontmatter(without_empty(data))}{body}\n"
+
     def format_export_report(self, summary: Dict[str, Any]) -> str:
         """Render the run summary as ``Export-Report.md``."""
         stats = summary.get("stats", {})
@@ -405,6 +504,7 @@ class MarkdownFormatter:
             "# Export-Report",
             "",
             f"- **Ergebnis**: {str(summary.get('result', '')).upper()}",
+            f"- **Modus**: {summary.get('settings', {}).get('mode', MIRROR)}",
             f"- **Zeitpunkt**: {summary.get('finished_at', '')}",
             f"- **Dauer**: {summary.get('duration_seconds', 0)} s",
             "",
@@ -454,6 +554,32 @@ class MarkdownFormatter:
                 lines.append(
                     f"| {link(c['file'], Path(c['file']).stem)} | {link(c['copy'], Path(c['copy']).stem)} |"
                 )
+        if summary.get("skipped_local"):
+            lines += [
+                "",
+                "## Lokal bearbeitet, nicht überschrieben",
+                "",
+                "In Asana geändert; die Datei im Vault bleibt, wie sie ist.",
+                "",
+                "| Datei | Stand in Asana | Asana |",
+                "|---|---|---|",
+            ]
+            for item in summary["skipped_local"]:
+                url = f"https://app.asana.com/0/0/{item['gid']}"
+                lines.append(
+                    f"| {link(item['file'], Path(item['file']).stem)} | "
+                    f"{item.get('modified_at') or ''} | [öffnen]({url}) |"
+                )
+        if summary.get("foreign_people"):
+            lines += [
+                "",
+                "## Fremde Personen",
+                "",
+                "Warnung: Diese Personen kommen in den Daten vor und gehören nicht zu deinen "
+                "Konten (`own_accounts`). Über sie wurde nichts geschrieben.",
+                "",
+            ]
+            lines += [f"- {name}" for name in summary["foreign_people"]]
         if summary.get("overwritten"):
             lines += ["", "## Überschriebene lokale Änderungen", ""]
             for item in summary["overwritten"]:
@@ -503,14 +629,19 @@ class MarkdownFormatter:
         for story in sorted(stories, key=lambda s: s.get("created_at") or ""):
             kind = story_kind(story)
             author = (story.get("created_by") or {}).get("name", "Unbekannt")
-            heading = f"{author} · {self._date(story.get('created_at'))}"
+            heading = self._date(story.get("created_at"))
+            if self.profile.people:
+                heading = f"{author} · {heading}"
             if kind == "comment":
-                text = rich_text(story.get("html_text"), story.get("text"))
+                text = self._rich_text(story.get("html_text"), story.get("text"))
                 if text:
                     quoted = [f"> {line}".rstrip() for line in text.split("\n")]
                     blocks.append("\n".join([f"> [!quote] {heading}", *quoted]))
             elif kind == "attachment_added":
-                name = (story.get("attachment") or {}).get("name") or story.get("text")
+                name = (story.get("attachment") or {}).get("name") or (
+                    # The text of the event names who did it
+                    story.get("text") if self.profile.people else None
+                )
                 blocks.append(f"📎 {heading}: {name or 'Anhang hinzugefügt'}")
         return blocks
 
@@ -584,7 +715,10 @@ class MarkdownFormatter:
 
     def _attachment_line(self, attachment: Dict[str, str]) -> str:
         if "path" in attachment:
-            return f"![[{attachment['path']}]]"
+            path = attachment["path"]
+            if self.profile.zones or is_image(path):
+                return f"![[{path}]]"
+            return f"[[{path}|{self.link_text(Path(path).name)}]]"
         name = self.link_text(attachment.get("name"))
         host = attachment.get("host", "extern")
         if not attachment.get("url"):

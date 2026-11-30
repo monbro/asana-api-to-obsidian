@@ -42,14 +42,27 @@ from src.export.archiver import (
     Archiver,
     move_project_folder,
 )
+from src.export.classify import NOTE, TASK, classify
 from src.export.formatter import MarkdownFormatter, scope_to_project
 from src.export.frontmatter import parse_frontmatter
 from src.export.gid_index import GidIndex
-from src.export.overview import OVERVIEW_FILENAME, overview_base
+from src.export.links import PROJECT as PROJECT_LINK
+from src.export.links import rewrite_links
+from src.export.mode import ExportProfile, resolve_mode
+from src.export.overview import (
+    BOARD_FILENAME,
+    OVERVIEW_FILENAME,
+    START_FILENAME,
+    board_base,
+    migrate_overview_base,
+    overview_base,
+    start_page,
+)
+from src.export.people import PeopleCollector, without_people
 from src.export.run import ExportResult, Project, RunLog
-from src.export.state import ExportState
+from src.export.state import ExportState, is_emptied, stored_mode
 from src.export.writer import VaultWriter
-from src.export.zones import hashable_text, merge_preserved
+from src.export.zones import merge_preserved
 from src.utils.files import (
     PathAllocator,
     content_hash,
@@ -117,9 +130,32 @@ class AsanaExporter:
     def __init__(self, settings: ExporterSettings) -> None:
         self.settings = settings
         self.vault_path: Path = settings.vault_path
-        self.api = AsanaApiClient(settings.token, settings.requests_per_minute)
-        self.state = ExportState(settings.vault_path, load=not settings.rebuild_state)
-        self.formatter = MarkdownFormatter()
+        self.profile = ExportProfile.for_mode(
+            resolve_mode(
+                settings.mode, stored_mode(settings.vault_path), settings.rebuild_state
+            )
+        )
+        self.conflict_policy = (
+            settings.conflict_policy or self.profile.default_conflict_policy
+        )
+        self.api = AsanaApiClient(
+            settings.token,
+            settings.requests_per_minute,
+            field_details=self.profile.flat_fields,
+            dependencies=self.profile.dependencies,
+        )
+        # Nothing visible left: start over, whatever the old state says
+        emptied = is_emptied(settings.vault_path)
+        self.state = ExportState(
+            settings.vault_path, load=not (settings.rebuild_state or emptied)
+        )
+        if emptied and not settings.dry_run:
+            self.state.discard_files()
+        self.formatter = MarkdownFormatter(self.profile)
+        self.people = PeopleCollector(settings.own_accounts)
+        if settings.rebuild_state:
+            # Even a run that fails early must not forget what the vault is
+            self.state.mode = self.profile.name
         self.writer = VaultWriter(self.vault_path, self.state, settings.dry_run)
         self.writer.make_folder(self.vault_path)
         self.paths = PathAllocator()
@@ -147,10 +183,13 @@ class AsanaExporter:
             or ``INTERRUPTED``.
         """
         logger.info("=" * 60)
-        logger.info("Starting Asana to Obsidian Export")
+        logger.info("Starting Asana to Obsidian Export (mode: %s)", self.profile.name)
         logger.info("=" * 60)
 
         self.run_log = RunLog()
+        self.people = PeopleCollector(self.settings.own_accounts)
+        # Task GID → kind and name per project, for the dry run
+        self._classified: Dict[str, Dict[str, List[str]]] = {}
         self._run_started_at = datetime.now(timezone.utc)
         result = ExportResult.OK
         try:
@@ -178,8 +217,12 @@ class AsanaExporter:
 
     def _export(self) -> None:
         user = self.api.get_user_info()
-        logger.info("Authenticated as: %s", user.get("name", "Unknown"))
+        name = user.get("name") or "Unknown"
+        if "@" not in name:
+            logger.info("Authenticated as: %s", name)
+        self.people.allow(user.get("name"), user.get("email"))
         self._select_workspace(user.get("workspaces") or [])
+        self.state.mode = self.profile.name
         self._create_gitignore()
         self._create_overview()
         self.gid_index = GidIndex(self.vault_path)
@@ -199,10 +242,16 @@ class AsanaExporter:
         known.add(MY_TASKS_GID)
         Archiver(
             self.settings, self.api, self.state, self.writer,
-            self.run_log, self._resolve_task_path,
+            self.run_log, self._resolve_task_path, self.profile,
         ).run(projects, known)
 
-        self._write_project_files(projects)
+        new_pages = self._write_project_files(projects)
+        if self.profile.wikilinks and not self.settings.dry_run:
+            self._link_pass(projects, new_pages)
+        if self.profile.start_page:
+            self._create_start_page()
+        if not self.profile.people:
+            self._report_foreign_people(projects)
 
     def _select_workspace(self, workspaces: List[Dict]) -> None:
         wanted = self.settings.workspace
@@ -236,6 +285,13 @@ class AsanaExporter:
         for task_id, path in self.gid_index.tasks.items():
             relative = self._to_relative(path)
             self.state.set_task_path(task_id, relative)
+            if not self.profile.zones:
+                # Tells unchanged tasks apart.  There is no hash, so changed
+                # ones are never overwritten.
+                text = path.read_text(encoding="utf-8", errors="replace")
+                modified = parse_frontmatter(text)[0].get("modified")
+                if isinstance(modified, str):
+                    self.state.update_task(task_id, asana_modified_at=modified)
             for reason, folder in ARCHIVE_FOLDERS.items():
                 if relative.startswith(f"{ARCHIVE_DIR}/{folder}/"):
                     self.state.update_task(task_id, archived=reason)
@@ -243,6 +299,7 @@ class AsanaExporter:
             self.state.set_reference_path(
                 ref.task_gid, ref.project_gid, self._to_relative(path)
             )
+        self.state.mode = self.profile.name
         for readme in sorted(self.vault_path.rglob("README.md")):
             data, _ = parse_frontmatter(readme.read_text(encoding="utf-8", errors="replace"))
             if data.get("type") == "project" and data.get("asana_gid"):
@@ -286,13 +343,22 @@ class AsanaExporter:
             logger.info("Loading project %d/%d: %s", number, len(selected), name)
             try:
                 folder = self._project_folder(data)
+                tasks = self.api.get_project_tasks(data["gid"])
+                sections = self.api.get_project_sections(data["gid"])
+                statuses = self._load_statuses(data["gid"], name)
                 loaded[data["gid"]] = Project(
                     data=data,
                     folder=folder,
-                    tasks=self.api.get_project_tasks(data["gid"]),
-                    sections=self.api.get_project_sections(data["gid"]),
-                    status=self._load_status(data["gid"], name),
+                    tasks=tasks,
+                    sections=sections,
+                    status=max(
+                        statuses, key=lambda u: u.get("created_at") or "", default=None
+                    ),
+                    statuses=statuses,
                 )
+                self.people.collect(data)
+                for task in tasks:
+                    self.people.collect(task)
             except AsanaAuthError:
                 raise
             except Exception as exc:
@@ -301,16 +367,15 @@ class AsanaExporter:
                 self.run_log.failure(data["gid"], name, name, "project", exc)
         return loaded
 
-    def _load_status(self, project_id: str, name: str) -> Optional[Dict]:
+    def _load_statuses(self, project_id: str, name: str) -> List[Dict]:
         try:
-            updates = self.api.get_status_updates(project_id)
+            return self.api.get_status_updates(project_id)
         except AsanaAuthError:
             raise
         except AsanaApiError as exc:
             if exc.status not in _STATUS_UNAVAILABLE:
                 self.run_log.failure(project_id, name, name, "status_update", exc)
-            return None
-        return max(updates, key=lambda u: u.get("created_at") or "", default=None)
+            return []
 
     def _load_my_tasks(self) -> Optional[Project]:
         """Return the user's tasks that belong to no project."""
@@ -353,7 +418,7 @@ class AsanaExporter:
         folder = prefix + candidate
         if has_folder:
             return move_project_folder(
-                self.writer, self.state, project_id, current, folder
+                self.writer, self.state, self.profile, project_id, current, folder
             )
         self.state.set_project_folder(project_id, folder)
         return folder
@@ -378,6 +443,13 @@ class AsanaExporter:
                 if self._primary_project(task, project, projects) == project.gid:
                     jobs.append((task, project))
 
+        if self.profile.notes and self.settings.dry_run:
+            for task, project in jobs:
+                if not self._is_wanted(task):
+                    continue
+                kinds = self._classified.setdefault(project.name, {TASK: [], NOTE: []})
+                kinds[self._kind(task, project)].append(task.get("name") or "Untitled")
+
         executor = ThreadPoolExecutor(max_workers=self.settings.max_workers)
         try:
             futures = [executor.submit(self._export_one, *job) for job in jobs]
@@ -391,6 +463,17 @@ class AsanaExporter:
             executor.shutdown(wait=True, cancel_futures=True)
         self._stats["projects_exported"] = len(projects)
         self.writer.save_state()
+
+    def _kind(self, task: Dict, project: Project) -> str:
+        if not self.profile.notes:
+            return TASK
+        return classify(
+            task,
+            (project.name, Path(project.folder).name),
+            self.settings.note_projects,
+            self.settings.task_projects,
+            self.settings.note_min_chars,
+        )
 
     def _primary_project(
         self, task: Dict, current: Project, projects: Dict[str, Project]
@@ -453,7 +536,7 @@ class AsanaExporter:
             existing = file_path
             file_path, should_skip = self._handle_conflicts(task, file_path, record)
             if should_skip:
-                self.run_log.count("tasks_skipped_conflict")
+                self._skip_local(task_id, existing, modified_at, project)
                 return True
 
             stage = "subtasks"
@@ -488,6 +571,9 @@ class AsanaExporter:
                 "history": history,
                 "subtask_stories": subtask_stories,
             }
+            if not self.profile.people:
+                self._collect_people(full_task, subtasks, stories, subtask_stories)
+                raw = without_people({**raw, "history": []})
             self.writer.write(
                 self.vault_path / data_path,
                 json.dumps(raw, indent=2, ensure_ascii=False, sort_keys=True),
@@ -505,10 +591,12 @@ class AsanaExporter:
                 subtask_depth=self.settings.subtask_depth,
                 subtask_stories=subtask_stories,
                 data_path=data_path,
+                kind=self._kind(full_task, project),
             )
             if file_path is None:
                 file_path = self._default_path(task, folder)
-            markdown = self._keep_local_parts(markdown, existing)
+            if self.profile.zones:
+                markdown = self._keep_local_parts(markdown, existing)
             if existing and file_path == existing:
                 self._backup_local_edits(existing, record, markdown)
             self.writer.write(file_path, markdown)
@@ -524,7 +612,7 @@ class AsanaExporter:
                     task_id,
                     self._to_relative(file_path),
                     asana_modified_at=exported_modified_at,
-                    content_hash=content_hash(hashable_text(markdown)),
+                    content_hash=content_hash(self.profile.hashable(markdown)),
                     project_gid=project.gid,
                 )
             self.run_log.count("tasks_new" if record is None else "tasks_updated")
@@ -543,6 +631,27 @@ class AsanaExporter:
             self.run_log.count("tasks_failed")
             self._task_failure(task, project, stage, exc)
             return False
+
+    def _collect_people(self, task: Dict, subtasks: Dict, stories, subtask_stories) -> None:
+        items = [task, *(s for subs in subtasks.values() for s in subs), *stories]
+        items += [s for entries in subtask_stories.values() for s in entries]
+        for item in items:
+            self.people.collect(item)
+
+    def _skip_local(
+        self, task_id: str, path: Path, modified_at: Optional[str], project: Project
+    ) -> None:
+        """Leave a locally edited file alone and say so in the report."""
+        self.run_log.count("tasks_skipped_conflict")
+        if self.profile.zones:
+            return
+        relative = self._to_relative(path)
+        # Also known without a record, so that links and archive find the file
+        self.state.update_task(task_id, file=relative, project_gid=project.gid)
+        self.run_log.add(
+            "skipped_local",
+            {"gid": task_id, "file": relative, "modified_at": modified_at},
+        )
 
     def _backup_local_edits(
         self, path: Path, record: Optional[Dict], markdown: str
@@ -631,7 +740,16 @@ class AsanaExporter:
             return
         path = self.vault_path / stored
         if path.is_file():
-            self.writer.remove(path)
+            expected = self.state.get_reference_hash(task_id, project.gid)
+            untouched = self.profile.zones or expected == content_hash(
+                path.read_text(encoding="utf-8", errors="replace")
+            )
+            if untouched:
+                self.writer.remove(path)
+            else:
+                self.writer.move(
+                    path, self.vault_path / ARCHIVE_DIR / "Edited references"
+                )
         self.state.remove_reference(task_id, project.gid)
 
     def _plan(
@@ -657,7 +775,7 @@ class AsanaExporter:
     def _record_conflict(
         self,
         task_id: str,
-        record: Dict,
+        record: Optional[Dict],
         original: Path,
         copy: Path,
         modified_at: Optional[str],
@@ -668,7 +786,7 @@ class AsanaExporter:
             task_id,
             self._to_relative(original),
             asana_modified_at=modified_at,
-            content_hash=record.get("content_hash"),
+            content_hash=(record or {}).get("content_hash"),
             project_gid=project.gid,
         )
         conflict = {
@@ -813,11 +931,15 @@ class AsanaExporter:
     def _handle_conflicts(
         self, task: Dict, file_path: Optional[Path], record: Optional[Dict]
     ) -> Tuple[Optional[Path], bool]:
-        if file_path and self._is_local_modified(file_path, record):
-            if self.settings.conflict_policy == "skip":
+        if file_path and (
+            self._is_local_modified(file_path, record)
+            # The user's file is only replaced if it is known to be untouched
+            or (not self.profile.zones and not (record or {}).get("content_hash"))
+        ):
+            if self.conflict_policy == "skip":
                 logger.info("Local edits in %s; skipping due to policy.", task.get("name"))
                 return file_path, True
-            if self.settings.conflict_policy == "copy":
+            if self.conflict_policy == "copy":
                 return self._conflict_copy_path(file_path), False
         return file_path, False
 
@@ -829,7 +951,7 @@ class AsanaExporter:
             text = file_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             return True
-        return content_hash(hashable_text(text)) != expected
+        return content_hash(self.profile.hashable(text)) != expected
 
     def _conflict_copy_path(self, file_path: Path) -> Path:
         timestamp = datetime.now().strftime("%Y-%m-%d %H%M")
@@ -840,7 +962,9 @@ class AsanaExporter:
     # Phase 4: references and project files
     # ------------------------------------------------------------------
 
-    def _write_project_files(self, projects: Dict[str, Project]) -> None:
+    def _write_project_files(self, projects: Dict[str, Project]) -> List[Path]:
+        """Returns the project pages created for the user in this run."""
+        new_pages: List[Path] = []
         for project in projects.values():
             folder = self.vault_path / project.folder
             self.writer.make_folder(folder)
@@ -858,16 +982,120 @@ class AsanaExporter:
                     listed.append(scope_to_project(task, project.gid))
 
             if project.gid != MY_TASKS_GID:
-                self.writer.write(
-                    folder / "README.md",
-                    self.formatter.format_project_readme(project.data, project.status),
+                self._write_project_page(project, folder, new_pages)
+            if self.profile.project_index:
+                index_path = folder / "INDEX.md"
+                index = self.formatter.format_project_index(
+                    project.name, listed, project.sections, paths
                 )
-            index_path = folder / "INDEX.md"
-            index = self.formatter.format_project_index(
-                project.name, listed, project.sections, paths
-            )
-            self.writer.write(index_path, self._keep_local_parts(index, index_path))
+                self.writer.write(index_path, self._keep_local_parts(index, index_path))
         self.writer.save_state()
+        return new_pages
+
+    def _write_project_page(
+        self, project: Project, folder: Path, new_pages: List[Path]
+    ) -> None:
+        readme = folder / "README.md"
+        if self.profile.boards:
+            board = folder / BOARD_FILENAME
+            if not board.exists():
+                sections = [s.get("name") for s in project.sections]
+                self.writer.write(board, board_base(sections))
+        if not self.profile.project_readme_once:
+            self.writer.write(
+                readme,
+                self.formatter.format_project_readme(project.data, project.status),
+            )
+        elif not readme.exists():
+            self.writer.write(
+                readme,
+                self.formatter.format_migrate_readme(
+                    project.data,
+                    project.statuses,
+                    self._to_relative(folder / BOARD_FILENAME),
+                ),
+            )
+            new_pages.append(readme)
+
+    # ------------------------------------------------------------------
+    # Wikilinks and start page (migration)
+    # ------------------------------------------------------------------
+
+    def _link_target(self, kind: str, gid: str) -> Optional[Tuple[str, str]]:
+        if kind == PROJECT_LINK:
+            folder = self.state.project_folders().get(gid)
+            page = self.vault_path / folder / "README.md" if folder else None
+            if not (page and page.is_file()):
+                return None
+            return self._to_relative(page), Path(folder).name
+        stored = self.state.get_task_path(gid)
+        if not stored or not (self.vault_path / stored).is_file():
+            return None
+        return stored, Path(stored).stem
+
+    def _link_pass(self, projects: Dict[str, Project], new_pages: List[Path]) -> None:
+        """Turn Asana links into wikilinks once all targets exist.
+
+        Covers every task file that is still as exported, so that links to
+        tasks exported later are picked up.  Edited files are not touched.
+        """
+        for path in new_pages:
+            self._link_file(path)
+        for task_id in self.state.task_ids():
+            record = self.state.get_task_record(task_id) or {}
+            path = self.vault_path / record.get("file", "")
+            if not path.is_file() or not record.get("content_hash"):
+                continue
+            if self._is_local_modified(path, record):
+                continue
+            changed = self._link_file(path)
+            if changed:
+                self.state.update_task(
+                    task_id, content_hash=content_hash(self.profile.hashable(changed))
+                )
+        self.writer.save_state()
+
+    def _link_file(self, path: Path) -> Optional[str]:
+        """Returns the new content if the file changed."""
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        changed = rewrite_links(self._follow_moves(text), self._link_target)
+        if changed == text:
+            return None
+        self.writer.write(path, changed)
+        return changed
+
+    def _follow_moves(self, text: str) -> str:
+        """Point wikilinks at files the exporter has moved in this run."""
+        for item in self.run_log.events["moved"] + self.run_log.events["archived"]:
+            old, new = item.get("from", ""), item.get("to", "")
+            if not (old.endswith(".md") and new):
+                continue
+            for end in ("|", "]]", "\\|"):
+                text = text.replace(f"[[{old[:-3]}{end}", f"[[{new[:-3]}{end}")
+        return text
+
+    def _create_start_page(self) -> None:
+        path = self.vault_path / START_FILENAME
+        if path.exists():
+            return
+        links = []
+        for folder in sorted(self.state.project_folders().values()):
+            page = self.vault_path / folder / "README.md"
+            if folder.startswith(f"{ARCHIVE_DIR}/") or not page.is_file():
+                continue
+            link = self.formatter.wikilink(self._to_relative(page), Path(folder).name)
+            links.append((link, folder))
+        self.writer.write(path, start_page(links))
+
+    def _report_foreign_people(self, projects: Dict[str, Project]) -> None:
+        names = self.people.foreign()
+        for name in names:
+            self.run_log.add("foreign_people", name)
+        if names:
+            logger.warning("Persons who are not one of your accounts: %s", ", ".join(names))
 
     def _index_target(
         self, task: Dict, project: Project, projects: Dict[str, Project]
@@ -909,11 +1137,26 @@ class AsanaExporter:
             path = self.gid_index.find_reference(task_id, project.gid)
         if path is None:
             path = self._default_path(task, self.vault_path / project.folder)
-        self.writer.write(path, self._keep_local_parts(content, path))
+        if self.profile.zones:
+            self.writer.write(path, self._keep_local_parts(content, path))
+        else:
+            self._write_user_stub(task_id, project.gid, path, content)
         relative = self._to_relative(path)
         self.state.set_reference_path(task_id, project.gid, relative)
         self.run_log.count("reference_files")
         return relative
+
+    def _write_user_stub(
+        self, task_id: str, project_id: str, path: Path, content: str
+    ) -> None:
+        """Refresh a stub only while the user has not touched it."""
+        if path.is_file():
+            current = path.read_text(encoding="utf-8", errors="replace")
+            expected = self.state.get_reference_hash(task_id, project_id)
+            if current != content and content_hash(current) != expected:
+                return
+        self.writer.write(path, content)
+        self.state.set_reference_hash(task_id, project_id, content_hash(content))
 
     # ------------------------------------------------------------------
     # Summary and report
@@ -959,6 +1202,8 @@ class AsanaExporter:
             "archived": events["archived"],
             "would_archive": events["would_archive"],
             "moved": events["moved"],
+            "skipped_local": events["skipped_local"],
+            "foreign_people": events["foreign_people"],
             "api": self.api.stats,
             "started_at": started.isoformat(),
             "finished_at": now.isoformat(),
@@ -968,7 +1213,8 @@ class AsanaExporter:
                 "include_completed": self.settings.include_completed,
                 "completed_within_days": self.settings.completed_within_days,
                 "project_filter": self.settings.project_filter,
-                "conflict_policy": self.settings.conflict_policy,
+                "conflict_policy": self.conflict_policy,
+                "mode": self.profile.name,
                 "max_workers": self.settings.max_workers,
             },
         }
@@ -997,6 +1243,7 @@ class AsanaExporter:
 
     def _print_plan(self) -> None:
         events = self.run_log.events
+        print(f"Modus: {self.profile.name}")
         sections = (
             ("Neu", events["planned_new"]),
             ("Würde aktualisiert", events["planned_update"]),
@@ -1006,6 +1253,15 @@ class AsanaExporter:
             print(f"\n{title} ({len(items)}):")
             for item in items:
                 print(f"  - {item}")
+        if self._classified:
+            print("\nEinstufung je Projekt:")
+        for project, kinds in sorted(self._classified.items()):
+            print(f"\n{project}")
+            for kind, label in ((TASK, "Tasks"), (NOTE, "Notizen")):
+                names = ", ".join(sorted(kinds[kind]))
+                print(f"  {label} ({len(kinds[kind])}): {names}")
+        if events["foreign_people"]:
+            print(f"\nFremde Personen: {', '.join(events['foreign_people'])}")
 
     def _log_diff_report(self) -> None:
         stats = self._stats
@@ -1068,7 +1324,8 @@ class AsanaExporter:
     def _create_overview(self) -> None:
         path = self.vault_path / OVERVIEW_FILENAME
         if not path.exists():
-            self.writer.write(path, overview_base())
+            base = migrate_overview_base() if self.profile.boards else overview_base()
+            self.writer.write(path, base)
 
     def _create_gitignore(self) -> None:
         """Ensure the vault has the exporter .gitignore entries."""

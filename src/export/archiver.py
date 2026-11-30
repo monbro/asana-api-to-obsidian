@@ -12,10 +12,10 @@ from typing import Callable, Dict, List, Optional, Set
 from src.api.client import AsanaApiClient, AsanaApiError, AsanaAuthError
 from src.config import ARCHIVE_DIR, MY_TASKS_GID, ExporterSettings
 from src.export.frontmatter import parse_frontmatter, render_frontmatter
+from src.export.mode import ExportProfile
 from src.export.run import Project, RunLog
 from src.export.state import ExportState
 from src.export.writer import VaultWriter
-from src.export.zones import hashable_text
 from src.utils.files import content_hash
 
 logger = logging.getLogger(__name__)
@@ -31,17 +31,22 @@ ARCHIVE_FOLDERS = {
 }
 
 
-def is_unmodified(path: Path, record: Dict) -> bool:
+def is_unmodified(path: Path, record: Dict, profile: ExportProfile) -> bool:
     """Whether *path* still has the content of the last export."""
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return False
-    return content_hash(hashable_text(text)) == record.get("content_hash")
+    return content_hash(profile.hashable(text)) == record.get("content_hash")
 
 
 def move_project_folder(
-    writer: VaultWriter, state: ExportState, project_id: str, old: str, new: str
+    writer: VaultWriter,
+    state: ExportState,
+    profile: ExportProfile,
+    project_id: str,
+    old: str,
+    new: str,
 ) -> str:
     """Move a project folder and fix stored paths, links and embeds.
 
@@ -60,6 +65,7 @@ def move_project_folder(
         record = state.get_task_record(task_id) or {}
         if record.get("file"):
             records[vault / record["file"]] = (task_id, record)
+    stubs = {vault / p: (task, project) for task, project, p in state.references()}
     for path in vault.rglob("*.md"):
         if "_Backups" in path.parts:
             continue
@@ -71,10 +77,14 @@ def move_project_folder(
         if changed == text:
             continue
         task_id, record = records.get(path, (None, None))
-        was_unmodified = record and is_unmodified(path, record)
+        was_unmodified = record and is_unmodified(path, record, profile)
+        stub = stubs.get(path)
+        untouched_stub = stub and state.get_reference_hash(*stub) == content_hash(text)
         writer.write(path, changed)
+        if untouched_stub:
+            state.set_reference_hash(*stub, content_hash(changed))
         if was_unmodified:
-            state.update_task(task_id, content_hash=content_hash(hashable_text(changed)))
+            state.update_task(task_id, content_hash=content_hash(profile.hashable(changed)))
     return new
 
 
@@ -87,6 +97,7 @@ class Archiver:
         writer: VaultWriter,
         log: RunLog,
         resolve: Callable[[str, Optional[Dict]], Optional[Path]],
+        profile: ExportProfile,
     ) -> None:
         self.settings = settings
         self.vault = settings.vault_path
@@ -95,6 +106,7 @@ class Archiver:
         self.writer = writer
         self.log = log
         self.resolve = resolve
+        self.profile = profile
 
     def run(self, loaded: Dict[str, Project], known_projects: Set[str]) -> None:
         """Archive what is gone.
@@ -192,14 +204,15 @@ class Archiver:
             self.log.add("would_archive", {"reason": reason, "from": source})
             return
 
-        was_unmodified = is_unmodified(path, record)
+        was_unmodified = is_unmodified(path, record, self.profile)
         target = self.writer.move(path, folder)
-        if reason == REMOVED:
+        # A file of the user is moved but not rewritten
+        if reason == REMOVED and (self.profile.zones or was_unmodified):
             self._mark_removed(target)
         changes = {"file": target.relative_to(self.vault).as_posix(), "archived": reason}
         if was_unmodified:
             changes["content_hash"] = content_hash(
-                hashable_text(target.read_text(encoding="utf-8"))
+                self.profile.hashable(target.read_text(encoding="utf-8"))
             )
         self.state.update_task(task_id, **changes)
         self.log.add(
@@ -211,7 +224,7 @@ class Archiver:
             data, body = parse_frontmatter(path.read_text(encoding="utf-8"))
         except UnicodeDecodeError:
             return
-        if data:
+        if data and data.get("type") != "note":
             data["status"] = "removed"
             data["removed_detected_at"] = date.today()
             self.writer.write(path, render_frontmatter(data) + body)
@@ -254,7 +267,7 @@ class Archiver:
                 self.log.add("would_archive", {"reason": "project", "from": relative})
                 continue
             new = move_project_folder(
-                self.writer, self.state, project_id, relative,
+                self.writer, self.state, self.profile, project_id, relative,
                 f"{ARCHIVE_DIR}/Projects/{folder.name}",
             )
             self.log.add("archived", {"reason": "project", "from": relative, "to": new})

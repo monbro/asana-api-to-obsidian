@@ -246,7 +246,10 @@ class FakeAsana:
         not_found = (404, {"errors": [{"message": "Not Found"}]})
 
         if endpoint == "users/me":
-            return 200, {"data": {"gid": "me", "name": "Tester", "workspaces": self.workspaces}}
+            return 200, {"data": {
+                "gid": "me", "name": "Tester", "email": "tester@example.com",
+                "workspaces": self.workspaces,
+            }}
         if endpoint == "projects":
             archived = query.get("archived") == "true"
             projects = [
@@ -260,14 +263,14 @@ class FakeAsana:
         if endpoint == "users/me/user_task_list":
             return 200, {"data": {"gid": "utl1"}}
         if endpoint == "user_task_lists/utl1/tasks":
-            tasks = [self._public(self.tasks[g]) for g in self.my_tasks if g in self.tasks]
+            tasks = [self._public(self.tasks[g], query) for g in self.my_tasks if g in self.tasks]
             return 200, self._page(tasks, query)
         if parts[0] == "projects" and len(parts) == 3:
             gid = parts[1]
             if gid not in self.projects:
                 return not_found
             if parts[2] == "tasks":
-                tasks = [self._public(t) for t in self.tasks.values() if gid in t["projects"]]
+                tasks = [self._public(t, query) for t in self.tasks.values() if gid in t["projects"]]
                 return 200, self._page(tasks, query)
             if parts[2] == "sections":
                 return 200, self._page(self.sections[gid], query)
@@ -276,9 +279,9 @@ class FakeAsana:
             if gid not in self.tasks:
                 return not_found
             if len(parts) == 2:
-                return 200, {"data": self._public(self.tasks[gid])}
+                return 200, {"data": self._public(self.tasks[gid], query)}
             if parts[2] == "subtasks":
-                subs = [self._public(t) for t in self.tasks.values() if t["parent"] == gid]
+                subs = [self._public(t, query) for t in self.tasks.values() if t["parent"] == gid]
                 return 200, self._page(subs, query)
             if parts[2] == "stories":
                 return 200, self._page(self.stories.get(gid, []), query)
@@ -302,12 +305,32 @@ class FakeAsana:
             }
         return not_found
 
-    def _public(self, task: Dict) -> Dict:
+    def _dependencies(self, task: Dict, query: Dict) -> Dict:
+        """``dependencies``/``dependents`` are opt-in and hold only GIDs.
+
+        A task without a stored "dependencies" key stands for an account whose
+        plan does not offer them: the fields are absent.
+        """
+        wanted = query.get("opt_fields", "")
+        result = {}
+        if "dependencies" in wanted and "dependencies" in task:
+            result["dependencies"] = task["dependencies"]
+        dependents = [
+            {"gid": other["gid"]} for other in self.tasks.values()
+            if any(d["gid"] == task["gid"] for d in other.get("dependencies") or [])
+        ]
+        if "dependents" in wanted and dependents:
+            result["dependents"] = dependents
+        return result
+
+    def _public(self, task: Dict, query: Dict) -> Dict:
         """Shape a stored task the way the real API returns it."""
         parent = task["parent"]
         # Like the real API, a task has no "attachments" field
+        hidden = ("attachments", "dependencies")
         return {
-            **{k: v for k, v in task.items() if k != "attachments"},
+            **{k: v for k, v in task.items() if k not in hidden},
+            **self._dependencies(task, query),
             "parent": {"gid": parent, "name": self.tasks[parent]["name"]} if parent else None,
             "projects": [
                 {"gid": p, "name": self.projects[p]["name"]} for p in task["projects"]

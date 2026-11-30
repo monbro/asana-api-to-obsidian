@@ -69,3 +69,51 @@ Erstes Kennenlernen vorbereiten.
   folgt der Abschnitt „Weitere Unteraufgaben in Asana“ mit Links.
 - Mit `--include-history` folgt nach den Kommentaren ein eingeklappter Block „Verlauf“.
 - Die vollständigen Asana-Daten (auch das, was hier nicht angezeigt wird) stehen in `_Data/<GID>.json`.
+
+## Im Umzugs-Modus (`--mode migrate`)
+
+````markdown
+---
+asana_gid: '1200000000000100'
+asana_url: https://app.asana.com/0/0/1200000000000100
+type: task
+status: open
+project: Clients
+section: Aktiv
+due: 2026-12-15
+created: '2026-01-01T10:00:00Z'
+modified: '2026-01-02T10:00:00Z'
+tags:
+- Onboarding
+cover: '[[Clients/attachments/skizze.png]]'
+aufwand_stunden: 3
+blocked_by:
+- '[[Clients/Vertrag|Vertrag]]'
+---
+# Onboarding Jane Doe
+
+## Beschreibung
+
+Erstes Kennenlernen vorbereiten, siehe [[Clients/Checkliste|Checkliste]].
+
+## Anhänge
+
+![[Clients/attachments/skizze.png]]
+[[Clients/attachments/vertrag.pdf|vertrag.pdf]]
+
+## Unteraufgaben
+
+- [x] Vertrag senden ✅ 2026-01-01
+    An Jane per Mail.
+
+    > [!quote] 01.01.2026
+    > Unterschrieben zurück.
+    - [ ] Vorlage ausfüllen 🛫 2026-12-01 📅 2026-12-10
+
+## Kommentare
+
+> [!quote] 01.01.2026
+> Termin ist bestätigt.
+````
+
+Die Datei hat keine geschützten Bereiche: Sie gehört dir, und das Tool überschreibt sie nach einer Änderung nicht mehr.
