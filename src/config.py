@@ -95,6 +95,9 @@ NOTE_MIN_CHARS: int = 300
 FILENAME_MAX_LENGTH: int = 200
 """Maximum UTF-8 byte length of generated filenames (file systems allow 255)."""
 
+READABLE_NAME_LENGTH: int = 80
+"""Characters after which names of migrated files are cut at a word."""
+
 FILENAME_INVALID_CHARS: str = '<>:"/\\|?*#^[]'
 """Characters invalid in filenames, or breaking Obsidian wikilinks (``#^[]|``)."""
 
@@ -109,6 +112,8 @@ SKIP_FILENAMES: frozenset = frozenset({"INDEX.md", "README.md"})
 """Markdown filenames that the vault scanner always skips."""
 
 ARCHIVE_DIR: str = "_Archive"
+TEMPLATE_DIR: str = "_Vorlagen"
+"""Templates of a migrated vault."""
 MY_TASKS_FOLDER: str = "_My Tasks"
 DATA_DIR: str = "_Data"
 """Complete Asana data of every exported task, one JSON file per GID."""
@@ -175,8 +180,8 @@ class ExporterSettings:
     - "copy": keep the local file and write remote content to a conflict copy.
     """
 
-    include_completed: bool = False
-    """When True, include completed tasks in the export."""
+    include_completed: Optional[bool] = None
+    """Include completed tasks.  ``None``: only in migration mode."""
 
     completed_within_days: Optional[int] = None
     """If set, include completed tasks only when completed within this window."""
@@ -208,8 +213,9 @@ class ExporterSettings:
     workspace: Optional[str] = None
     """Workspace name or GID; required if the user has more than one."""
 
-    include_archived: bool = False
-    """Also export archived projects (into ``_Archive/Projects/``)."""
+    include_archived: Optional[bool] = None
+    """Also export archived projects (into ``_Archive/Projects/``).
+    ``None``: only in migration mode."""
 
     subtask_depth: int = SUBTASK_FETCH_DEPTH
     """How many levels of subtasks are embedded."""
@@ -226,6 +232,9 @@ class ExporterSettings:
     note_projects: Tuple[str, ...] = ()
     task_projects: Tuple[str, ...] = ()
     note_min_chars: int = NOTE_MIN_CHARS
+
+    hold_sections: Tuple[str, ...] = ()
+    """Section names that mean "on hold" (migration mode)."""
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +286,7 @@ class VaultConfig:
     note_projects: Tuple[str, ...] = ()
     task_projects: Tuple[str, ...] = ()
     note_min_chars: int = NOTE_MIN_CHARS
+    hold_sections: Tuple[str, ...] = ()
 
 
 # Keys in front of the first section
@@ -298,6 +308,7 @@ _CONFIG_KEYS = {
         "related_max_items": "related_max_items",
     },
     "cleanup": {"guide_whitelist": "guide_whitelist"},
+    "umzug": {"hold_sections": "hold_sections"},
 }
 
 
@@ -343,7 +354,7 @@ def _check(label: str, value, default):
         raise ConfigError(f'{label} must be "mirror" or "migrate"')
     if isinstance(default, tuple):
         if isinstance(value, list) and all(isinstance(v, str) and v for v in value):
-            if value or label.endswith("guide_whitelist"):
+            if value or label.endswith(("guide_whitelist", "hold_sections")):
                 return tuple(value)
         raise ConfigError(f"{label} must be a non-empty list of strings")
     if isinstance(value, bool) or not isinstance(value, (int, float)):

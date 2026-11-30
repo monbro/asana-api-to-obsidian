@@ -34,6 +34,7 @@ from src.config import (
     MY_TASKS_FOLDER,
     MY_TASKS_GID,
     SKIP_DIRS,
+    TEMPLATE_DIR,
     ExporterSettings,
 )
 from src.export.archiver import (
@@ -43,21 +44,29 @@ from src.export.archiver import (
     move_project_folder,
 )
 from src.export.classify import NOTE, TASK, classify
+from src.export import migration_status
 from src.export.formatter import MarkdownFormatter, scope_to_project
-from src.export.frontmatter import parse_frontmatter
+from src.export.frontmatter import parse_frontmatter, real_section
 from src.export.gid_index import GidIndex
+from src.export.hold import toml_block, unknown_names
+from src.export.html_markdown import rich_text
 from src.export.links import PROJECT as PROJECT_LINK
-from src.export.links import rewrite_links
+from src.export.links import main_link, rewrite_links
 from src.export.mode import ExportProfile, resolve_mode
 from src.export.overview import (
     BOARD_FILENAME,
     OVERVIEW_FILENAME,
+    PROJECTS_FILENAME,
     START_FILENAME,
+    TASK_TEMPLATE,
+    TASK_TEMPLATE_PATH,
     board_base,
     migrate_overview_base,
     overview_base,
+    projects_base,
     start_page,
 )
+from src.export.project_summary import summarize
 from src.export.people import PeopleCollector, without_people
 from src.export.run import ExportResult, Project, RunLog
 from src.export.state import ExportState, is_emptied, stored_mode
@@ -66,6 +75,7 @@ from src.export.zones import merge_preserved
 from src.utils.files import (
     PathAllocator,
     content_hash,
+    readable_filename,
     safe_delete,
     sanitize_filename,
 )
@@ -138,6 +148,10 @@ class AsanaExporter:
         self.conflict_policy = (
             settings.conflict_policy or self.profile.default_conflict_policy
         )
+        self.include_completed, self.include_archived = (
+            self.profile.everything if wanted is None else wanted
+            for wanted in (settings.include_completed, settings.include_archived)
+        )
         self.api = AsanaApiClient(
             settings.token,
             settings.requests_per_minute,
@@ -190,6 +204,9 @@ class AsanaExporter:
         self.people = PeopleCollector(self.settings.own_accounts)
         # Task GID → kind and name per project, for the dry run
         self._classified: Dict[str, Dict[str, List[str]]] = {}
+        # Project name and its section names, as loaded
+        self._sections: List[Tuple[str, List[str]]] = []
+        self._migration_status: Optional[Dict] = None
         self._run_started_at = datetime.now(timezone.utc)
         result = ExportResult.OK
         try:
@@ -225,6 +242,8 @@ class AsanaExporter:
         self.state.mode = self.profile.name
         self._create_gitignore()
         self._create_overview()
+        if self.profile.start_page:
+            self._create_user_files()
         self.gid_index = GidIndex(self.vault_path)
         if self.settings.rebuild_state:
             self._rebuild_state()
@@ -236,6 +255,8 @@ class AsanaExporter:
             projects[MY_TASKS_GID] = my_tasks
         if not projects and not selected:
             logger.warning("No projects found.")
+        if self.profile.boards:
+            self._collect_sections(projects)
 
         self._export_all_tasks(projects)
 
@@ -252,6 +273,42 @@ class AsanaExporter:
             self._create_start_page()
         if not self.profile.people:
             self._report_foreign_people(projects)
+        if self.profile.migration_status and not self.settings.dry_run:
+            self._collect_migration_status(projects)
+
+    def _collect_migration_status(self, projects: Dict[str, Project]) -> None:
+        limits = []
+        if self.settings.project_filter:
+            limits.append(f"nur Projekt „{self.settings.project_filter}“ geprüft")
+        if not self.include_archived:
+            limits.append("ohne archivierte Projekte (--no-archived)")
+        events = self.run_log.events
+        self._migration_status = migration_status.collect(
+            self.vault_path,
+            self.state,
+            projects,
+            self._is_wanted,
+            events["failures"],
+            events["skipped_local"],
+            limits,
+        )
+
+    def _collect_sections(self, projects: Dict[str, Project]) -> None:
+        self._sections = [
+            (
+                p.name,
+                [n for s in p.sections if (n := real_section(s.get("name")))],
+            )
+            for p in projects.values()
+        ]
+        # Only a complete list tells whether a configured name is a typo
+        if self.settings.project_filter or self._stats["projects_failed"]:
+            return
+        for name in unknown_names(
+            self.settings.hold_sections, (n for _, names in self._sections for n in names)
+        ):
+            logger.warning("hold_sections: no project has a section '%s'.", name)
+            self.run_log.add("unknown_hold_sections", name)
 
     def _select_workspace(self, workspaces: List[Dict]) -> None:
         wanted = self.settings.workspace
@@ -319,7 +376,7 @@ class AsanaExporter:
     def _get_projects_to_export(self) -> Tuple[List[Dict], Set[str]]:
         """Return the selected projects and the GIDs of all projects."""
         projects = self.api.get_projects()
-        if self.settings.include_archived:
+        if self.include_archived:
             projects += [
                 {**p, "archived": True} for p in self.api.get_projects(archived=True)
             ]
@@ -410,7 +467,10 @@ class AsanaExporter:
 
         base = sanitize_filename(project.get("name") or "") or "untitled"
         taken = {f.casefold() for gid, f in folders.items() if gid != project_id}
-        reserved = {n.casefold() for n in (*SKIP_DIRS, MY_TASKS_FOLDER, "attachments")}
+        own = (TEMPLATE_DIR,) if self.profile.start_page else ()
+        reserved = {
+            n.casefold() for n in (*SKIP_DIRS, *own, MY_TASKS_FOLDER, "attachments")
+        }
         candidate, counter = base, 0
         while candidate.casefold() in reserved or (prefix + candidate).casefold() in taken:
             counter += 1
@@ -881,6 +941,7 @@ class AsanaExporter:
                 return None
             if isinstance(file_path, ExternalLink):
                 self.run_log.count("attachments_linked")
+                self.state.mark_attachment_linked(attachment_id)
                 return file_path
             relative = self._to_relative(file_path)
             self.state.mark_attachment_downloaded(attachment_id, relative)
@@ -904,7 +965,8 @@ class AsanaExporter:
         return merge_preserved(markdown, old)
 
     def _default_path(self, task: Dict, folder: Path) -> Path:
-        filename = sanitize_filename(task.get("name") or "") or "untitled"
+        clean = readable_filename if self.profile.readable_names else sanitize_filename
+        filename = clean(task.get("name") or "") or "untitled"
         return self.paths.allocate(folder / f"{filename}.md")
 
     def _resolve_task_path(
@@ -999,8 +1061,15 @@ class AsanaExporter:
         if self.profile.boards:
             board = folder / BOARD_FILENAME
             if not board.exists():
-                sections = [s.get("name") for s in project.sections]
-                self.writer.write(board, board_base(sections))
+                sections = [real_section(s.get("name")) for s in project.sections]
+                self.writer.write(
+                    board,
+                    board_base(
+                        sections,
+                        self._card_properties(project),
+                        self.settings.hold_sections,
+                    ),
+                )
         if not self.profile.project_readme_once:
             self.writer.write(
                 readme,
@@ -1013,9 +1082,28 @@ class AsanaExporter:
                     project.data,
                     project.statuses,
                     self._to_relative(folder / BOARD_FILENAME),
+                    overview=summarize(project, self.settings.hold_sections),
                 ),
             )
             new_pages.append(readme)
+
+    def _card_properties(self, project: Project) -> Set[str]:
+        """The properties worth showing on the project's cards."""
+        found: Set[str] = set()
+        for task in project.tasks:
+            if task.get("completed"):  # the board shows open tasks only
+                continue
+            if task.get("due_on") or task.get("due_at"):
+                found.add("due")
+            if task.get("start_on") or task.get("start_at"):
+                found.add("start")
+            if task.get("tags"):
+                found.add("tags")
+            if task.get("num_subtasks") and self.settings.subtask_depth > 0:
+                found.add("subtasks")
+            if main_link(rich_text(task.get("html_notes"), task.get("notes"), False)):
+                found.add("link")
+        return found
 
     # ------------------------------------------------------------------
     # Wikilinks and start page (migration)
@@ -1079,16 +1167,8 @@ class AsanaExporter:
 
     def _create_start_page(self) -> None:
         path = self.vault_path / START_FILENAME
-        if path.exists():
-            return
-        links = []
-        for folder in sorted(self.state.project_folders().values()):
-            page = self.vault_path / folder / "README.md"
-            if folder.startswith(f"{ARCHIVE_DIR}/") or not page.is_file():
-                continue
-            link = self.formatter.wikilink(self._to_relative(page), Path(folder).name)
-            links.append((link, folder))
-        self.writer.write(path, start_page(links))
+        if not path.exists():
+            self.writer.write(path, start_page())
 
     def _report_foreign_people(self, projects: Dict[str, Project]) -> None:
         names = self.people.foreign()
@@ -1194,7 +1274,12 @@ class AsanaExporter:
             if path and (self.vault_path / path).is_file():
                 failure = {**failure, "file": path}
             failures.append(failure)
+        status = (
+            {"migration_status": self._migration_status}
+            if self.profile.migration_status else {}
+        )
         return {
+            **status,
             "result": result.value,
             "failures": failures,
             "conflicts": events["conflicts"],
@@ -1204,13 +1289,14 @@ class AsanaExporter:
             "moved": events["moved"],
             "skipped_local": events["skipped_local"],
             "foreign_people": events["foreign_people"],
+            "unknown_hold_sections": events["unknown_hold_sections"],
             "api": self.api.stats,
             "started_at": started.isoformat(),
             "finished_at": now.isoformat(),
             "duration_seconds": round((now - started).total_seconds(), 2),
             "stats": self._stats,
             "settings": {
-                "include_completed": self.settings.include_completed,
+                "include_completed": self.include_completed,
                 "completed_within_days": self.settings.completed_within_days,
                 "project_filter": self.settings.project_filter,
                 "conflict_policy": self.conflict_policy,
@@ -1262,6 +1348,15 @@ class AsanaExporter:
                 print(f"  {label} ({len(kinds[kind])}): {names}")
         if events["foreign_people"]:
             print(f"\nFremde Personen: {', '.join(events['foreign_people'])}")
+        if events["unknown_hold_sections"]:
+            names = ", ".join(events["unknown_hold_sections"])
+            print(f"\nWarnung, hold_sections in keinem Projekt gefunden: {names}")
+        if any(names for _, names in self._sections):
+            print(
+                "\nAbschnitte für .asana2obsidian.toml (zurückgestellte durch Entfernen "
+                "des '#' wählen):\n"
+            )
+            print(toml_block(self._sections))
 
     def _log_diff_report(self) -> None:
         stats = self._stats
@@ -1309,7 +1404,7 @@ class AsanaExporter:
             return True
         if self.settings.completed_within_days is not None:
             return self._completed_within_days(task.get("completed_at") or "")
-        return self.settings.include_completed
+        return self.include_completed
 
     def _completed_within_days(self, completed_at: str) -> bool:
         if not completed_at:
@@ -1321,10 +1416,22 @@ class AsanaExporter:
         delta = datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)
         return delta.days <= self.settings.completed_within_days
 
+    def _create_user_files(self) -> None:
+        """The bases and the template of a migrated vault, each created once."""
+        for name, content in (
+            (PROJECTS_FILENAME, projects_base()),
+            (TASK_TEMPLATE_PATH, TASK_TEMPLATE),
+        ):
+            if not (self.vault_path / name).exists():
+                self.writer.write(self.vault_path / name, content)
+
     def _create_overview(self) -> None:
         path = self.vault_path / OVERVIEW_FILENAME
         if not path.exists():
-            base = migrate_overview_base() if self.profile.boards else overview_base()
+            base = (
+                migrate_overview_base(self.settings.hold_sections)
+                if self.profile.boards else overview_base()
+            )
             self.writer.write(path, base)
 
     def _create_gitignore(self) -> None:

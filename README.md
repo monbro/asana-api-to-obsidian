@@ -34,7 +34,7 @@ Alles läuft über `python3 -m src.cli <befehl>`. `--vault` kann entfallen, wenn
 | `verify` | Einrichtung und API-Zugriff prüfen | `python3 verify_setup.py` |
 | `export` | Aus Asana exportieren | `python3 asana_obsidian_exporter.py` |
 | `enhance` | Vault anreichern | `python3 enhance_vault.py` |
-| `report` | Letzten Export-Bericht anzeigen | – |
+| `report` | Letzten Export-Bericht anzeigen (`--umzug`: nur den Umzugsstand) | – |
 
 ```bash
 python3 -m src.cli verify --vault ~/Obsidian/Asana
@@ -53,6 +53,7 @@ python3 -m src.cli export --vault ~/Obsidian/Asana --enhance
 | `--workspace NAME\|GID` | Pflicht, wenn du mehrere Workspaces hast |
 | `--include-completed`, `--completed-days N` | Erledigte Tasks aufnehmen (alle bzw. der letzten N Tage) |
 | `--include-archived` | Archivierte Projekte nach `_Archive/Projects/` exportieren |
+| `--no-completed`, `--no-archived` | Erledigtes bzw. Archiviertes weglassen (im Umzugs-Modus sonst dabei) |
 | `--include-history` | Asana-Verlauf als eingeklappten Block |
 | `--subtask-depth N` | Eingebettete Unteraufgaben-Ebenen (Standard 2) |
 | `--conflict-policy overwrite\|skip\|copy` | Umgang mit lokal bearbeiteten Dateien (Standard `overwrite`, im Umzugs-Modus `skip`) |
@@ -73,16 +74,43 @@ auch hier nur gelesen. Alles in den Abschnitten danach beschreibt den Spiegel-Mo
 
 ### Ablauf
 
-1. Probelauf in einen **neuen** Ordner. Er zeigt je Projekt, was als Notiz und was als Task eingestuft würde:
+1. Probelauf in einen **neuen** Ordner. Er zeigt je Projekt, was als Notiz und was als Task eingestuft würde, und
+   listet am Ende alle Abschnitte:
 
    ```bash
-   python3 -m src.cli export --vault ~/Obsidian/Zuhause --mode migrate --include-completed --dry-run
+   python3 -m src.cli export --vault ~/Obsidian/Zuhause --mode migrate --dry-run
    ```
 
-2. Einstufung bei Bedarf in `<Vault>/.asana2obsidian.toml` anpassen (siehe unten).
-3. Derselbe Befehl ohne `--dry-run`. Weitere Läufe holen Neues aus Asana nach und überschreiben nichts, was du
-   bearbeitet hast.
-4. Wenn du Asana nicht mehr benutzt, exportierst du einfach nicht mehr. Einen Abschluss-Befehl gibt es nicht.
+2. Einstufung bei Bedarf in `<Vault>/.asana2obsidian.toml` anpassen (siehe unten). Zurückgestellte Abschnitte jetzt
+   wählen (siehe [Zurückgestellte Abschnitte](#zurückgestellte-abschnitte)): Die Übersichten entstehen beim ersten Lauf.
+3. Derselbe Befehl ohne `--dry-run`. Erledigte Tasks und archivierte Projekte kommen mit. Weitere Läufe holen Neues aus
+   Asana nach und überschreiben nichts, was du bearbeitet hast.
+4. Prüfen, ob alles da ist: `python3 -m src.cli report --vault ~/Obsidian/Zuhause --umzug`. Er nennt fehlende Tasks mit
+   Grund, Anhänge (geladen, nur verlinkt, fehlgeschlagen), verbleibende Asana-Links und Dateien, die du bearbeitet hast
+   und die in Asana neuer sind. „vollständig“ gilt nur für das, was dieser Lauf geladen hat; Einschränkungen wie
+   `--project` stehen daneben.
+5. Wenn du Asana nicht mehr benutzt, exportierst du einfach nicht mehr. Einen Abschluss-Befehl gibt es nicht.
+
+### Zurückgestellte Abschnitte
+
+Abschnitte wie „= on Hold“ heißen in jedem Projekt anders, deshalb rät das Tool nicht. Der Probelauf gibt alle Namen als
+fertigen Block aus; entferne bei den passenden das `#` und kopiere den Block ans Ende der Konfigurationsdatei:
+
+```toml
+[umzug]
+hold_sections = [
+  # Finding a Job
+  "@ToRemember & Hold",  # Vorschlag
+  # "Bewerben Leipzig 2024",
+]
+```
+
+Tasks darin bleiben `status: open`. `Übersicht.base` blendet sie in „Offen je Projekt“, „Offen je Abschnitt“ und „Lange
+nicht angefasst“ aus und zeigt sie unter „Zurückgestellt“; im Board stehen die Spalten hinten. Ziehst du eine Karte
+heraus, ist der Task sofort wieder normal. Namen, die es nirgends gibt, meldet der Bericht.
+
+Vorhandene `.base`-Dateien ändert das Tool nicht. Nach einer Änderung der Liste löschst du `Übersicht.base` (und bei
+Bedarf `Board.base` eines Projekts), der nächste Lauf legt sie neu an, oder du trägst den Namen selbst ein.
 
 Ein Vault gehört zu einem Modus. Ein Lauf im anderen Modus bricht mit Exit-Code 2 ab, ohne etwas zu schreiben.
 Hast du den Ordner geleert, beginnt der nächste Lauf von vorn, auch im anderen Modus: Liegt darin keine sichtbare Datei
@@ -109,17 +137,38 @@ du `--mode migrate` nicht jedes Mal angeben musst, trage `mode = "migrate"` in d
   `note_projects` und `task_projects`; sonst ist eine Notiz ein offener Eintrag ohne Fälligkeit, Start und
   Unteraufgaben mit mindestens `note_min_chars` (300) Zeichen Beschreibung.
 - **Unteraufgaben** im Format des Plugins „Tasks“ (`- [ ] Titel 🛫 2026-12-01 📅 2026-12-15`, erledigt mit `✅`).
-- **Projektordner:** `Board.base` (Kanban und Tabelle) und eine `README.md` mit Beschreibung, allen Status-Updates und
-  dem eingebetteten Board. Beide werden nur einmal angelegt. Es gibt keine `INDEX.md`.
-- **Startseite:** `Start.md` mit „Heute“, „Überfällig“, „Nächste 7 Tage“, Projekten und zuletzt Geändertem; einmal
-  angelegt. Später hinzugekommene Projekte trägst du selbst ein.
+- **Karten:** `link` (der externe Link, wenn die Beschreibung damit beginnt oder fast nur daraus besteht) und `subtasks`
+  (offene/alle direkten Unteraufgaben, z. B. `2/5`). Das Board zeigt `due`, `start`, `link`, `subtasks` und `tags` nur,
+  wenn ein offener Task des Projekts sie beim Anlegen hatte.
+- **Abschnitte:** Asanas Standard-Abschnitt wird nicht als `section` geschrieben. Diese Tasks stehen in der Spalte
+  „None“, dem Eingang des Projekts. Bases zeigt nur Spalten, die in `groupOrder` stehen: Einen Abschnitt, der erst
+  später in Asana entsteht, trägst du in `Board.base` selbst ein.
+- **Dateinamen:** lesbar statt mit `_` (`beworben: Jobs` → `beworben - Jobs`). Namen über 80 Zeichen werden an einer
+  Wortgrenze gekürzt; der volle Name steht als Überschrift und in `aliases`. Gilt nur für neue Dateien.
+- **Projektordner:** `Board.base` (Kanban und Tabelle) und eine `README.md` mit Beschreibung, allen Status-Updates,
+  den Abschnitten mit der Zahl offener Tasks und dem eingebetteten Board. Im Frontmatter: `projekt_status`
+  (`active`; `someday` nach einem Jahr ohne Änderung; `archived`), `offene_tasks`, `abschnitte`. Beide werden nur einmal
+  angelegt, die Zahlen sind also der Stand des Exports. Es gibt keine `INDEX.md`.
+- **Übersichten:** `Übersicht.base` beginnt mit „Offen je Projekt“ (gruppiert nach Ordner, weil „+ New“ die Property
+  `project` leer lässt); `Projekte.base` zeigt die aktiven und alle Projekte.
+- **Startseite:** `Start.md` mit „Heute“, „Überfällig“, „Nächste 7 Tage“, aktiven Projekten und zuletzt Geändertem;
+  einmal angelegt.
 - **Nicht verfügbar:** `enhance`, `--enhance` und `--no-frontmatter`.
+
+### Nach dem Umzug arbeiten
+
+- **Neuer Task:** im Board auf „+ New“. Die Karte erscheint in der Spalte „None“, von dort ziehst du sie weiter.
+  Außerhalb des Boards (Dateibaum, „Neue Notiz“) fügst du die Vorlage `_Vorlagen/Task.md` ein (Core-Plugin „Templates“,
+  Vorlagenordner `_Vorlagen`). Ohne `type: task` und `status: open` zeigt keine Ansicht die Datei.
+- **Erledigen:** `status: completed` setzen, für „Erledigt (30 Tage)“ zusätzlich `done`.
+- **Zurückstellen:** die Karte in eine zurückgestellte Spalte ziehen.
+- **Verschieben:** Karte ziehen; Obsidian ändert `section`, der Ordner bleibt.
+- **Projekt zurückstellen oder abschließen:** `projekt_status` in der `README.md` ändern.
 
 ### Obsidian einrichten
 
 - **Kanban:** nativ in Bases ab Obsidian 1.14. Verschiebst du eine Karte, ändert Obsidian `section` in der Datei.
-  Erledigt wird ein Task über `status: completed` (z. B. in der Tabellen-Ansicht); er verschwindet dann aus dem Board.
-  Für „Erledigt (30 Tage)“ zusätzlich `done` setzen.
+  Erledigte Tasks verschwinden aus dem Board.
 - **Kalender:** nicht nativ. Es gibt die Community-Plugins „Calendar Bases“ und „Bases Calendar“. Nach der Installation
   fügst du in `Übersicht.base` eine Ansicht dieses Typs über `due` hinzu. Das Tool legt keine an.
 - **Startseite:** Community-Plugin „Homepage“ installieren und auf `Start` zeigen lassen.
@@ -287,7 +336,7 @@ gleichzeitig laufen; ein verwaistes Lock wird automatisch übernommen.
 ## Entwicklung
 
 ```bash
-python3 -m pytest tests/ -q     # 288 Tests, ausschließlich gegen eine Fake-API
+python3 -m pytest tests/ -q     # 343 Tests, ausschließlich gegen eine Fake-API
 ```
 
 ```
@@ -298,7 +347,8 @@ src/
 ├── api/                # client.py (HTTP, read-only), rate_limiter.py
 ├── export/             # exporter, archiver, writer, run, state, gid_index,
 │                       # formatter, frontmatter, zones, lock,
-│                       # mode, links, people, classify, overview
+│                       # mode, links, people, classify, overview, hold,
+│                       # project_summary, migration_status
 ├── vault/              # scanner, enhancer, cleanup, safety
 └── utils/              # files, logging_config
 tests/                  # inkl. fakes/fake_asana.py

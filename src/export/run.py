@@ -63,6 +63,7 @@ _LISTS = (
     "planned_update",
     "skipped_local",
     "foreign_people",
+    "unknown_hold_sections",
 )
 
 

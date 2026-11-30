@@ -36,6 +36,7 @@ _DEFAULT_STATE: Dict[str, Any] = {
     "workspace_id": None,
     "mode": None,
     "reference_hashes": {},
+    "linked_attachments": [],
     "last_run": None,
     "last_sync": None,
 }
@@ -378,6 +379,22 @@ class ExportState:
         """Record the *relative_path* for a downloaded attachment."""
         with self._lock:
             self._data["downloaded_attachments"][attachment_id] = relative_path
+
+    def mark_attachment_linked(self, attachment_id: str) -> None:
+        """Record a file hosted outside Asana; there is nothing to download."""
+        with self._lock:
+            if attachment_id not in self._data["linked_attachments"]:
+                self._data["linked_attachments"].append(attachment_id)
+
+    def count_linked_attachments(self) -> int:
+        with self._lock:
+            return len(self._data["linked_attachments"])
+
+    def count_downloaded_attachments(self, vault_path: Path) -> int:
+        """Downloaded attachments whose file is still in the vault."""
+        with self._lock:
+            paths = set(self._data["downloaded_attachments"].values())
+        return sum((vault_path / path).is_file() for path in paths)
 
     # ------------------------------------------------------------------
     # Metadata

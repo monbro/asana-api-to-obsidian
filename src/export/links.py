@@ -41,6 +41,46 @@ _LINK = re.compile(
 # Properties that hold links to other tasks
 LINK_PROPERTIES = ("blocked_by", "blocks")
 
+# For the "link" property: a markdown link or a bare URL
+_ANY_LINK = re.compile(
+    r"!?\[[^\]\n]*\]\((?:<(?P<angled>https?://[^>\n]+)>|(?P<plain>https?://[^()\s]+))\)"
+    r"|<?(?P<bare>https?://[^\s<>\"'`]+)>?"
+)
+_LINE_MARKERS = re.compile(r"\A(?:[\s>*_#-]|\d+\.\s)*")
+# A description with no more text than this besides its links "is a link"
+_LINK_ONLY_CHARS = 40
+
+
+def _url_of(match: re.Match) -> str:
+    url = match["angled"] or match["plain"]
+    if url:
+        return url
+    url = match["bare"].rstrip(".,;:!?*_~")
+    while url.endswith(")") and url.count(")") > url.count("("):
+        url = url[:-1].rstrip(".,;:!?")
+    return url
+
+
+def main_link(description: str) -> Optional[str]:
+    """The external link a description is about, if it is about one.
+
+    That is: the description starts with a link or has little text besides its
+    links.  Asana links do not count; they are dead once Asana is gone.
+    """
+    matches = list(_ANY_LINK.finditer(description))
+    if not matches:
+        return None
+    start = _LINE_MARKERS.match(description).end()
+    rest = "".join(_ANY_LINK.sub("", description).split())
+    if matches[0].start() > start and len(rest) > _LINK_ONLY_CHARS:
+        return None
+    for match in matches:
+        url = _url_of(match)
+        if not url.startswith(_HOST):
+            return url
+    return None
+
+
 Resolver = Callable[[str, str], Optional[Tuple[str, str]]]
 """``(kind, gid)`` → ``(vault-relative markdown file, name)`` or ``None``."""
 

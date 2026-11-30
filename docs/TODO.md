@@ -35,7 +35,8 @@ Bis dahin den Export nicht als einzige Sicherung verwenden.
 
 ## Umzugs-Modus
 
-Umgesetzt nach [plans/04-umzug.md](plans/04-umzug.md) (Branch `umzugs-modus`), bisher nur gegen die Fake-API getestet.
+Umgesetzt nach [plans/04-umzug.md](plans/04-umzug.md) (Branch `umzugs-modus`) und
+[plans/05-umzug-ausbau.md](plans/05-umzug-ausbau.md) (Branch `umzug-ausbau`), bisher nur gegen die Fake-API getestet.
 
 In Obsidian prüfen:
 
@@ -43,9 +44,17 @@ In Obsidian prüfen:
 - [ ] Das in der Projekt-`README.md` eingebettete Board zeigt nur dieses Projekt.
 - [ ] `Übersicht.base`: „Ohne Datum“, „Überfällig“ samt Formel `tage_ueberfaellig` und „Erledigt (30 Tage)“ zeigen
       Treffer ohne Fehlermeldung. Die Doku beschreibt `isEmpty()` auf fehlenden Properties nicht.
-- [ ] Die eingebetteten Ansichten in `Start.md` erscheinen.
+- [ ] Die eingebetteten Ansichten in `Start.md` erscheinen, auch „Aktive Projekte“.
+- [ ] „Lange nicht angefasst“ zeigt Treffer ohne Fehlermeldung (Datum wird aus dem Text `modified` gelesen).
+- [ ] Mit `hold_sections`: „Zurückgestellt“ zeigt sie, „Offen je Projekt“ nicht.
+- [ ] „Offen je Projekt“ zeigt die Gruppen nach Ordner, auch eine über „+ New“ angelegte Karte.
 
 Gegen die echte API prüfen (nur mit Freigabe):
+
+- [ ] Voller Umzugs-Lauf ohne `--project` in einen leeren Ordner, danach `report --umzug`.
+- [ ] Liefert `projects/{gid}/tasks` erledigte Tasks ohne `completed_since`? Die Doku sagt es nur für „My Tasks“.
+- [ ] Wie heißt der Standard-Abschnitt wirklich? Die Doku nennt ihn nicht (behandelt: „(no section)“,
+      „Untitled section“, leer).
 
 - [ ] Lauf mit `--mode migrate`: Werden `dependencies`, `date_value` und `multi_enum_values` akzeptiert und geliefert,
       auch ohne Premium-Konto?

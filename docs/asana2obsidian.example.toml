@@ -21,6 +21,10 @@ resources = ["= Resources 4 Me"]
 related_min_similarity = 0.15
 related_max_items = 5
 
+# Umzugs-Modus: Abschnitte, die „zurückgestellt“ bedeuten. Der Probelauf listet alle Namen.
+[umzug]
+hold_sections = []
+
 # Dateien, die VaultCleanup immer als echte Anleitungen behandelt.
 [cleanup]
 guide_whitelist = ["Anleitung digitale Zusammenarbeit.md", "Anleitung Onlinekurs Zugang.md", "Business Profiling.md", "Coaching Contract.md", "Onboarding Checkliste.md", "Willkommensinfo Coaching.md"]

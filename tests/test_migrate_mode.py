@@ -436,7 +436,7 @@ def test_board_and_readme(tmp_path, project):
     kanban = board["views"][0]
     assert kanban["type"] == "kanban"
     assert kanban["groupBy"] == {"property": "note.section", "direction": "ASC"}
-    assert kanban["groupOrder"] == ["Doing", "Later", None]
+    assert kanban["groupOrder"] == [None, "Doing", "Later"]
     assert board["views"][1]["type"] == "table"
 
     readme = read(tmp_path, "Alpha/README.md")
@@ -516,7 +516,7 @@ def test_start_page_is_created_once(tmp_path, project):
     run(tmp_path, project)
     start = read(tmp_path, "Start.md")
     assert "![[Übersicht.base#Heute fällig]]" in start
-    assert "[[Alpha/README|Alpha]]" in start
+    assert "![[Projekte.base#Aktive Projekte]]" in start
     assert_no_dead_links(vault(tmp_path))
 
     (vault(tmp_path) / "Start.md").write_text("mine\n", encoding="utf-8")

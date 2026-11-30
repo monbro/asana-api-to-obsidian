@@ -26,6 +26,7 @@ from src.config import (
     ExporterSettings,
     load_vault_config,
 )
+from src.export import migration_status
 from src.export.exporter import AsanaExporter, ExportResult
 from src.export.lock import LockedError, RunLock
 from src.export.mode import (
@@ -92,17 +93,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="What to do with locally edited files (default: overwrite, "
         "in migrate mode: skip).",
     )
-    export.add_argument(
-        "--include-completed", action="store_true", help="Include completed tasks."
-    )
+    def switch(name: str, include_help: str) -> None:
+        # None: the default of the mode
+        group = export.add_mutually_exclusive_group()
+        group.add_argument(
+            f"--include-{name}", action="store_true", default=None, help=include_help
+        )
+        group.add_argument(
+            f"--no-{name}",
+            dest=f"include_{name}",
+            action="store_false",
+            help=f"Leave {name} out (migrate mode includes them by default).",
+        )
+
+    switch("completed", "Include completed tasks.")
     export.add_argument(
         "--completed-days",
         type=int,
         help="Include tasks completed within the last N days.",
     )
-    export.add_argument(
-        "--include-archived", action="store_true", help="Include archived projects."
-    )
+    switch("archived", "Include archived projects.")
     export.add_argument(
         "--include-history", action="store_true", help="Add system stories."
     )
@@ -166,6 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     report = commands.add_parser("report", help="Print the last export report.")
     vault_option(report)
+    report.add_argument(
+        "--umzug",
+        action="store_true",
+        help="Only show whether everything has arrived (migrate mode).",
+    )
     return parser
 
 
@@ -216,6 +231,7 @@ def _export(args: argparse.Namespace) -> int:
         note_projects=config.note_projects,
         task_projects=config.task_projects,
         note_min_chars=config.note_min_chars,
+        hold_sections=config.hold_sections,
         vault_path=vault,
         debug=args.debug,
         project_filter=args.project,
@@ -318,7 +334,14 @@ def _report(args: argparse.Namespace) -> int:
     if not path.is_file():
         print(f"Kein Bericht gefunden: {path}", file=sys.stderr)
         return 1
-    print(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    if args.umzug:
+        start = text.find(f"\n{migration_status.HEADING}\n")
+        if start < 0:
+            print("Der Bericht hat keinen Umzugsstand (nur im Umzugs-Modus).", file=sys.stderr)
+            return 1
+        text = text[start + 1:]
+    print(text)
     return 0
 
 

@@ -23,7 +23,9 @@ from src.export.frontmatter import (
     without_empty,
 )
 from src.export.html_markdown import rich_text
-from src.export.links import LINK_PROPERTIES
+from src.export import migration_status
+from src.export.project_summary import ProjectSummary
+from src.export.links import LINK_PROPERTIES, main_link
 from src.export.mode import MIRROR, ExportProfile
 from src.export.zones import ENHANCER_ZONE, USER_ZONE
 from src.utils.files import sanitize_filename
@@ -140,7 +142,12 @@ class MarkdownFormatter:
         if frontmatter:
             head = render_frontmatter(
                 self._frontmatter(
-                    task, project_name, kind, self._cover(downloaded_attachments)
+                    task,
+                    project_name,
+                    kind,
+                    cover=self._cover(downloaded_attachments),
+                    link=main_link(description),
+                    subtasks=subtasks,
                 )
             )
         body = "\n\n".join(block for block in blocks if block)
@@ -153,12 +160,13 @@ class MarkdownFormatter:
         task: Dict[str, Any],
         project_name: str,
         kind: str,
-        cover: Optional[str] = None,
+        **extras: Any,
     ) -> Dict[str, Any]:
+        """*extras* are the properties only a migrated vault has."""
         section = self._section_name(task)
         if not self.profile.flat_fields:
             return build_task_frontmatter(task, project_name, section, kind)
-        return build_migrate_frontmatter(task, project_name, section, kind, cover)
+        return build_migrate_frontmatter(task, project_name, section, kind, **extras)
 
     @staticmethod
     def _cover(attachments: Optional[List[Dict[str, str]]]) -> Optional[str]:
@@ -462,6 +470,7 @@ class MarkdownFormatter:
         project: Dict[str, Any],
         statuses: List[Dict[str, Any]],
         board_path: str,
+        overview: Optional[ProjectSummary] = None,
     ) -> str:
         """The project page of a migrated vault: written once, then the user's.
 
@@ -469,6 +478,7 @@ class MarkdownFormatter:
             project:    Project dict.
             statuses:   All status updates.
             board_path: Vault-relative path of the project's ``.base`` file.
+            overview:   State of the project at the time of the export.
         """
         name = project.get("name", "Untitled")
         data = {
@@ -478,6 +488,8 @@ class MarkdownFormatter:
             "created": (project.get("created_at") or "")[:10] or None,
         }
         blocks = [f"# {name}", (project.get("notes") or "").strip()]
+        if overview:
+            data["projekt_status"] = overview.status
         if statuses:
             blocks.append("## Status-Updates")
         for status in sorted(
@@ -492,9 +504,20 @@ class MarkdownFormatter:
             )
             blocks.append(f"### {heading}")
             blocks.append((status.get("text") or "").strip())
+        if overview and overview.sections:
+            lines = [
+                f"- {self.link_text(title) if title else 'ohne Abschnitt'}: {count}"
+                f"{' (zurückgestellt)' if held else ''}"
+                for title, count, held in overview.sections
+            ]
+            blocks.append("## Abschnitte\n\n" + "\n".join(lines))
         blocks.append(f"## Board\n\n![[{board_path}]]")
         body = "\n\n".join(block for block in blocks if block)
-        return f"{render_frontmatter(without_empty(data))}{body}\n"
+        data = without_empty(data)
+        if overview:  # a count of zero is worth showing
+            data["offene_tasks"] = overview.open_tasks
+            data["abschnitte"] = overview.section_count
+        return f"{render_frontmatter(data)}{body}\n"
 
     def format_export_report(self, summary: Dict[str, Any]) -> str:
         """Render the run summary as ``Export-Report.md``."""
@@ -580,6 +603,15 @@ class MarkdownFormatter:
                 "",
             ]
             lines += [f"- {name}" for name in summary["foreign_people"]]
+        if summary.get("unknown_hold_sections"):
+            lines += [
+                "",
+                "## Unbekannte Namen in hold_sections",
+                "",
+                "Warnung: Diese Abschnitte kommen in keinem Projekt vor (Tippfehler?).",
+                "",
+            ]
+            lines += [f"- {name}" for name in summary["unknown_hold_sections"]]
         if summary.get("overwritten"):
             lines += ["", "## Überschriebene lokale Änderungen", ""]
             for item in summary["overwritten"]:
@@ -594,6 +626,8 @@ class MarkdownFormatter:
                 for item in summary[key]:
                     target = f" → `{item['to']}`" if item.get("to") else ""
                     lines.append(f"- {item['reason']}: `{item['from']}`{target}")
+        if "migration_status" in summary:
+            lines += ["", *migration_status.render(summary["migration_status"], link)]
         return "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------------

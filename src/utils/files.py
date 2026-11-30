@@ -15,7 +15,13 @@ import unicodedata
 from pathlib import Path
 from typing import Optional
 
-from src.config import ATTACHMENT_CHUNK_SIZE, FILENAME_INVALID_CHARS, FILENAME_MAX_LENGTH, SKIP_FILENAMES
+from src.config import (
+    ATTACHMENT_CHUNK_SIZE,
+    FILENAME_INVALID_CHARS,
+    FILENAME_MAX_LENGTH,
+    READABLE_NAME_LENGTH,
+    SKIP_FILENAMES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +53,34 @@ def sanitize_filename(name: str, max_length: int = FILENAME_MAX_LENGTH) -> str:
     stem = name[: len(name) - len(suffix)].encode("utf-8")
     stem = stem[: max_length - len(suffix.encode("utf-8"))]
     return stem.decode("utf-8", errors="ignore").rstrip(". ") + suffix
+
+
+_READABLE = str.maketrans(
+    {":": " -", "/": "-", "\\": "-", "|": "-", '"': "'", "<": "(", ">": ")", "?": ""}
+)
+
+
+def _readable(name: str) -> str:
+    name = name.translate(_READABLE)
+    name = "".join(c if c.isprintable() else " " for c in name)
+    return " ".join(name.split()).rstrip(" !_.")
+
+
+def is_cut_name(name: str) -> bool:
+    """Whether ``readable_filename`` has to shorten *name*."""
+    return len(_readable(name)) > READABLE_NAME_LENGTH
+
+
+def readable_filename(name: str) -> str:
+    """Like ``sanitize_filename``, but made to be read: for files of the user."""
+    name = _readable(name)
+    if len(name) > READABLE_NAME_LENGTH:
+        head = name[: READABLE_NAME_LENGTH + 1]
+        # At a word boundary, unless that leaves hardly anything
+        cut = head.rfind(" ")
+        name = head[: cut if cut > READABLE_NAME_LENGTH // 2 else READABLE_NAME_LENGTH]
+        name = name.rstrip(" -–!_.,;(")
+    return sanitize_filename(name)
 
 
 def get_file_hash(file_path: Path) -> str:

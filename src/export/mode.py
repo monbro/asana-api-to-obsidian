@@ -42,6 +42,12 @@ class ExportProfile:
     project_index: bool = True
     boards: bool = False
     start_page: bool = False
+    everything: bool = False
+    """Completed tasks and archived projects are exported unless switched off."""
+    readable_names: bool = False
+    """Filenames for reading; a cut name is kept as an alias."""
+    migration_status: bool = False
+    """The report says whether everything has arrived."""
 
     @classmethod
     def for_mode(cls, name: str) -> "ExportProfile":
@@ -64,6 +70,9 @@ class ExportProfile:
                 project_index=False,
                 boards=True,
                 start_page=True,
+                everything=True,
+                readable_names=True,
+                migration_status=True,
             )
         raise ValueError(f"unknown mode: {name}")
 

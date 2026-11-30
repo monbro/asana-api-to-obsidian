@@ -8,6 +8,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import yaml
 
+from src.utils.files import is_cut_name
+
 # Maintained by the enhancer: kept across re-exports and ignored for conflicts
 ENHANCER_FIELDS = ("tags", "related")
 
@@ -19,8 +21,21 @@ _RESERVED = frozenset({
     "asana_gid", "asana_url", "asana_project_gid", "asana_tags", "type", "status",
     "project", "section", "assignee", "due", "start", "done", "created", "modified",
     "completed_at", "removed_detected_at", "original_project", "tags", "related",
-    "cover", "blocked_by", "blocks", "title", "aliases", "cssclasses",
+    "cover", "blocked_by", "blocks", "title", "aliases", "cssclasses", "link",
+    "subtasks",
 })
+
+
+# Asana files every task without a section under one of these.  The names are
+# not documented by Asana.
+_DEFAULT_SECTIONS = frozenset({"", "(no section)", "untitled section"})
+
+
+def real_section(name: Optional[str]) -> Optional[str]:
+    """``None`` for Asana's default section, else *name*."""
+    if (name or "").strip().casefold() in _DEFAULT_SECTIONS:
+        return None
+    return name
 
 
 def property_name(field_name: str) -> str:
@@ -67,6 +82,8 @@ def build_migrate_frontmatter(
     section: Optional[str],
     kind: str = "task",
     cover: Optional[str] = None,
+    link: Optional[str] = None,
+    subtasks: Optional[list] = None,
 ) -> Dict[str, Any]:
     """Frontmatter of a migrated file: no persons, one property per field."""
     due = task.get("due_on") or (task.get("due_at") or "")[:10]
@@ -74,16 +91,24 @@ def build_migrate_frontmatter(
     data = {
         "asana_gid": str(task.get("gid") or "") or None,
         "asana_url": task.get("permalink_url") or None,
+        # The full name, if the filename holds only its beginning
+        "aliases": [task["name"]] if is_cut_name(task.get("name") or "") else None,
         "type": kind,
         "status": None if kind == "note" else status,
         "project": project_name or None,
-        "section": section or None,
+        "section": real_section(section),
         "due": _as_date(due),
         "start": _as_date(task.get("start_on") or (task.get("start_at") or "")[:10]),
         "done": _as_date((task.get("completed_at") or "")[:10]),
         "created": task.get("created_at") or None,
         "modified": task.get("modified_at") or None,
         "completed_at": task.get("completed_at") or None,
+        "link": link,
+        # Open of all direct subtasks, for the cards
+        "subtasks": (
+            f"{sum(not s.get('completed') for s in subtasks)}/{len(subtasks)}"
+            if subtasks else None
+        ),
         "tags": [
             "-".join(t["name"].split()).replace("#", "")
             for t in task.get("tags") or [] if t.get("name")
